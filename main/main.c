@@ -16,13 +16,69 @@ static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 
+/* --- Allocator wrappers for RACE (avoids firmware calloc/realloc symbols) --- */
+void *race_malloc(size_t sz) {
+    if (sz == 0) sz = 1;
+    uint8_t *raw = (uint8_t *)malloc(sz + 16);
+    if (!raw) return NULL;
+    ((size_t *)raw)[0] = sz;
+    return raw + 16;
+}
+
+void *race_calloc(size_t n, size_t s) {
+    size_t tot = n * s;
+    void *p = race_malloc(tot);
+    if (p) memset(p, 0, tot);
+    return p;
+}
+
+void race_free(void *ptr) {
+    if (!ptr) return;
+    free((uint8_t *)ptr - 16);
+}
+
+void *race_realloc(void *ptr, size_t new_sz) {
+    if (!ptr) return race_malloc(new_sz);
+    if (new_sz == 0) { race_free(ptr); return NULL; }
+    size_t old_sz = ((size_t *)((uint8_t *)ptr - 16))[0];
+    void *np = race_malloc(new_sz);
+    if (!np) return NULL;
+    memcpy(np, ptr, (old_sz < new_sz) ? old_sz : new_sz);
+    race_free(ptr);
+    return np;
+}
+
 /* --- Standard C library implementations required by RACE core --- */
+long strtol(const char *s, char **endptr, int base) {
+    const char *p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    int sign = 1;
+    if (*p == '-') { sign = -1; p++; }
+    else if (*p == '+') p++;
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+        base = 16; p += 2;
+    } else if (base == 0 && p[0] == '0') {
+        base = 8; p++;
+    } else if (base == 0) {
+        base = 10;
+    }
+    long val = 0;
+    const char *start = p;
+    while (*p) {
+        int d = -1;
+        if (*p >= '0' && *p <= '9') d = *p - '0';
+        else if (*p >= 'a' && *p <= 'z') d = *p - 'a' + 10;
+        else if (*p >= 'A' && *p <= 'Z') d = *p - 'A' + 10;
+        if (d < 0 || d >= base) break;
+        val = val * base + d;
+        p++;
+    }
+    if (endptr) *endptr = (char *)((p == start) ? s : p);
+    return val * sign;
+}
+
 int atoi(const char *s) {
-    int v = 0, sign = 1;
-    while (*s == ' ' || *s == '\t') s++;
-    if (*s == '-') { sign = -1; s++; } else if (*s == '+') s++;
-    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
-    return v * sign;
+    return (int)strtol(s, NULL, 10);
 }
 
 char *strcpy(char *dest, const char *src) {
