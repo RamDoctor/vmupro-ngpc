@@ -21,17 +21,18 @@ jobs:
           rm -rf vmupro-sdk main/race
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-          echo "=== LARGE ARRAYS IN RACE ==="
-          grep -rn -E "\[[0-9]{6,}|\[0x[0-9a-fA-F]{5,}|mainrom|realrom" main/race/*.c main/race/*.h || true
 
-      - name: Compile and Inspect Symbols
+      - name: Compile and Inspect Sizes + Symbols
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build || true
-          echo "=== TOP 20 LARGEST SYMBOLS ==="
-          xtensa-esp32s3-elf-nm --size-sort -r build/esp-idf/main/libmain.a | head -n 20 || true
-          echo "=== LIBMAIN UND SYMBOLS ==="
-          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
+          echo "=== LARGE ARRAYS ==="
+          grep -rn -E "\[[0-9]{6,}|\[0x[0-9a-fA-F]{5,}|mainrom|realrom" main/race/*.c main/race/*.h || true
+          echo "=== SIZE PER OBJ ==="
+          xtensa-esp32s3-elf-size build/esp-idf/main/libmain.a || true
+          echo "=== UNIQUE UND SYMBOLS ==="
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a | grep " U " | sort -u || true
+          echo "=== END INSPECT ==="
