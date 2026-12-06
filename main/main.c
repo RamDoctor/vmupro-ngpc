@@ -3,7 +3,8 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdarg.h>
+#include <time.h>
+#include <sys/time.h>
 
 #include "vmupro_sdk.h"
 #include "libretro.h"
@@ -15,7 +16,7 @@ static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 
-/* --- Embedded Libc implementations required by RACE core --- */
+/* --- Standard C library implementations required by RACE core --- */
 int atoi(const char *s) {
     int v = 0, sign = 1;
     while (*s == ' ' || *s == '\t') s++;
@@ -56,27 +57,20 @@ void *memmove(void *dest, const void *src, size_t n) {
     return dest;
 }
 
-typedef struct { long quot; long rem; } my_ldiv_t;
-my_ldiv_t ldiv(long numer, long denom) {
-    my_ldiv_t r;
+ldiv_t ldiv(long numer, long denom) {
+    ldiv_t r;
     r.quot = (denom != 0) ? (numer / denom) : 0;
     r.rem  = (denom != 0) ? (numer % denom) : 0;
     return r;
 }
 
-long time(long *tloc) {
-    long t = 1700000000L;
+time_t time(time_t *tloc) {
+    time_t t = 1700000000LL;
     if (tloc) *tloc = t;
     return t;
 }
 
-struct tm {
-    int tm_sec; int tm_min; int tm_hour;
-    int tm_mday; int tm_mon; int tm_year;
-    int tm_wday; int tm_yday; int tm_isdst;
-};
-
-struct tm *localtime(const long *timep) {
+struct tm *localtime(const time_t *timep) {
     (void)timep;
     static struct tm t = {
         .tm_sec = 0, .tm_min = 0, .tm_hour = 12,
@@ -84,23 +78,6 @@ struct tm *localtime(const long *timep) {
         .tm_wday = 0, .tm_yday = 0, .tm_isdst = 0
     };
     return &t;
-}
-
-int sprintf(char *str, const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    /* VMUPro snprintf format takes variable arguments */
-    int r = vmupro_snprintf(str, 256, format, args);
-    va_end(args);
-    return r;
-}
-
-int snprintf(char *str, size_t size, const char *format, ...) {
-    va_list args;
-    va_start(args, format);
-    int r = vmupro_snprintf(str, size, format, args);
-    va_end(args);
-    return r;
 }
 
 /* --- Filestream implementation for Libretro VFS --- */
