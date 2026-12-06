@@ -103,12 +103,11 @@ jobs:
             cp vmupro-sdk/examples/network/icon.bmp icon.bmp
           fi
 
-      - name: Compile ngpc.vmupack and 3 symbol tests (elf_loader 1.0.0)
+      - name: Compile and Package ngpc.vmupack
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
           ROOT="$(pwd)"
-          SDK_C="$ROOT/vmupro-sdk/sdk/c"
           PACKER="$ROOT/vmupro-sdk/tools/packer/packer.sh"
           chmod +x "$PACKER"
           mkdir -p "$ROOT/out"
@@ -144,73 +143,13 @@ jobs:
           rm -f sdkconfig dependencies.lock
           idf.py set-target esp32s3
           idf.py build
+          echo "=== APP.ELF UND SYMBOLS ==="
+          find build -maxdepth 1 -name "*.app.elf" -exec xtensa-esp32s3-elf-readelf -Ws {} + | grep "UND" || true
           "$PACKER" --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
           cp vmupro_ngpc.vmupack "$ROOT/out/ngpc.vmupack"
 
-          # T1: strtol + calloc + realloc
-          rm -rf /tmp/t1 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t1
-          cp "$ROOT/main/idf_component.yml" /tmp/t1/main/
-          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t1/CMakeLists.txt
-          sed -i 's/"Network Example"/"T1 Stdlib"/g' /tmp/t1/metadata.json
-          cat << 'EOF' > /tmp/t1/main/network.c
-          #include <stdlib.h>
-          #include "vmupro_sdk.h"
-          void app_main(void){
-              vmupro_start_double_buffer_renderer();
-              long v=strtol("123",NULL,10); char *p=calloc(4,4); p=realloc(p,32); if(p) free(p); (void)v;
-              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
-              vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_set_font(VMUPRO_FONT_SMALL);
-              vmupro_draw_text("T1 Stdlib OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
-              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
-              vmupro_stop_double_buffer_renderer();
-          }
-          EOF
-          (cd /tmp/t1 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
-          cp /tmp/t1/network_example.vmupack "$ROOT/out/T1_Stdlib.vmupack"
-
-          # T2: vmupro_get_back_buffer
-          rm -rf /tmp/t2 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t2
-          cp "$ROOT/main/idf_component.yml" /tmp/t2/main/
-          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t2/CMakeLists.txt
-          sed -i 's/"Network Example"/"T2 BackBuf"/g' /tmp/t2/metadata.json
-          cat << 'EOF' > /tmp/t2/main/network.c
-          #include "vmupro_sdk.h"
-          void app_main(void){
-              vmupro_start_double_buffer_renderer();
-              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
-              vmupro_display_clear(VMUPRO_COLOR_BLACK);
-              uint8_t *fb=vmupro_get_back_buffer(); (void)fb;
-              vmupro_set_font(VMUPRO_FONT_SMALL);
-              vmupro_draw_text("T2 BackBuf OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
-              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
-              vmupro_stop_double_buffer_renderer();
-          }
-          EOF
-          (cd /tmp/t2 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
-          cp /tmp/t2/network_example.vmupack "$ROOT/out/T2_BackBuf.vmupack"
-
-          # T3: emubrowser
-          rm -rf /tmp/t3 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t3
-          cp "$ROOT/main/idf_component.yml" /tmp/t3/main/
-          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t3/CMakeLists.txt
-          sed -i 's/"Network Example"/"T3 EmuBrowser"/g' /tmp/t3/metadata.json
-          cat << 'EOF' > /tmp/t3/main/network.c
-          #include "vmupro_sdk.h"
-          void app_main(void){
-              vmupro_start_double_buffer_renderer();
-              if(0){ vmupro_emubrowser_settings_t s=vmupro_emubrowser_defaults(); char p[256]; vmupro_emubrowser_init(s); vmupro_emubrowser_render_contents(p); }
-              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
-              vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_set_font(VMUPRO_FONT_SMALL);
-              vmupro_draw_text("T3 Browser OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
-              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
-              vmupro_stop_double_buffer_renderer();
-          }
-          EOF
-          (cd /tmp/t3 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
-          cp /tmp/t3/network_example.vmupack "$ROOT/out/T3_EmuBrowser.vmupack"
-
-      - name: Upload ngpc and test .vmupacks
+      - name: Upload ngpc.vmupack
         uses: actions/upload-artifact@v4
         with:
           name: ngpc-vmupack
-          path: "out/*.vmupack"
+          path: "out/ngpc.vmupack"
