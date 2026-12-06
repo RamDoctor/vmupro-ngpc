@@ -81,12 +81,14 @@ struct tm *localtime(const time_t *timep) {
 }
 
 /* --- Filestream implementation for Libretro VFS --- */
+void filestream_vfs_init(const struct retro_vfs_interface_info *vfs_info) {
+    (void)vfs_info;
+}
+
 struct RFILE {
     FILE *fp;
 };
 
-void filestream_vfs_init(void *vfs_info) {
-    (void)vfs_info;
 RFILE *filestream_open(const char *path, unsigned mode, unsigned hints) {
     (void)hints;
     const char *m = "rb";
@@ -194,7 +196,7 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
             for (unsigned x = 0; x < cw; x++) d[x] = swap16(s[x]);
         }
     } else {
-        int sy = 6; /* Centered vertically: (240 - 228) / 2 */
+        int sy = 6;
         for (int y = 0; y < 152; y++) {
             const uint16_t *s = (const uint16_t *)(src_bytes + (size_t)y * pitch);
             int y1 = sy + (y * 3) / 2;
