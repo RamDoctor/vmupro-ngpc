@@ -1,3 +1,6 @@
+file(GLOB LIBGCC_OBJS "libgcc_objs/*.o")
+set_source_files_properties(${LIBGCC_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+
 idf_component_register(
     SRCS
         "main.c"
@@ -16,6 +19,7 @@ idf_component_register(
         "race/deps/blip/Blip_Buffer.c"
         "race/cz80.c"
         "race/cz80_support.c"
+        ${LIBGCC_OBJS}
     INCLUDE_DIRS
         "."
         "race"
