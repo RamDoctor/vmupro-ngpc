@@ -15,17 +15,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Checkout VMUPro SDK
-        uses: actions/checkout@v4
-        with:
-          repository: AppCakeLtd/vmupro-sdk
-          path: vmupro-sdk
-
-      - name: Checkout RACE Emulator Core
-        uses: actions/checkout@v4
-        with:
-          repository: libretro/RACE
-          path: main/race
+      - name: Fetch SDK and RACE core
+        shell: bash
+        run: |
+          rm -rf vmupro-sdk main/race
+          git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
+          git clone --depth 1 https://github.com/libretro/RACE.git main/race
+          echo "=== main/ files ==="
+          ls -la main/
+          echo "=== RACE Makefile.common ==="
+          cat main/race/Makefile.common
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
