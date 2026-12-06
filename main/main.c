@@ -5,97 +5,172 @@
 #include <stdint.h>
 
 #include "vmupro_sdk.h"
+#include "libretro.h"
+#include <streams/file_stream.h>
 
 #define ROM_DIR "/sdcard/roms/ngpc"
-#define NGPC_WIDTH  160
-#define NGPC_HEIGHT 152
-
-/* RACE external declarations */
-extern uint16_t *ngpc_screen_buffer;
-extern int emu_init(void);
-extern int emu_load_rom(const char *path);
-extern void emu_execute_frame(void);
-extern void emu_set_input(uint8_t input_state);
 
 static bool g_running = true;
 static bool g_scale_1_5x = true;
+static uint16_t g_input_bits = 0;
 
-/*
- * Blit RACE's 160x152 framebuffer to VMU Pro's 240x240 display:
- * Either centered (160x152) or scaled 1.5x to 240x228!
- */
-static void render_screen(const uint16_t *src_buf, bool scale_1_5x) {
+/* Lightweight filestream_* implementation backed by VMUPro stdio (/sdcard) */
+struct RFILE {
+    FILE *fp;
+};
+
+RFILE *filestream_open(const char *path, unsigned mode, unsigned hints) {
+    (void)hints;
+    const char *m = "rb";
+    if ((mode & RETRO_VFS_FILE_ACCESS_READ_WRITE) == RETRO_VFS_FILE_ACCESS_READ_WRITE) m = "r+b";
+    else if (mode & RETRO_VFS_FILE_ACCESS_WRITE) m = "wb";
+    FILE *fp = fopen(path, m);
+    if (!fp) return NULL;
+    RFILE *rf = (RFILE *)malloc(sizeof(RFILE));
+    if (!rf) { fclose(fp); return NULL; }
+    rf->fp = fp;
+    return rf;
+}
+
+int filestream_close(RFILE *stream) {
+    if (!stream) return -1;
+    int r = fclose(stream->fp);
+    free(stream);
+    return r;
+}
+
+int64_t filestream_read(RFILE *stream, void *s, int64_t len) {
+    if (!stream || len <= 0) return 0;
+    return (int64_t)fread(s, 1, (size_t)len, stream->fp);
+}
+
+int64_t filestream_write(RFILE *stream, const void *s, int64_t len) {
+    if (!stream || len <= 0) return 0;
+    return (int64_t)fwrite(s, 1, (size_t)len, stream->fp);
+}
+
+int64_t filestream_seek(RFILE *stream, int64_t offset, int seek_position) {
+    if (!stream) return -1;
+    int w = SEEK_SET;
+    if (seek_position == RETRO_VFS_SEEK_POSITION_CURRENT) w = SEEK_CUR;
+    else if (seek_position == RETRO_VFS_SEEK_POSITION_END) w = SEEK_END;
+    return (int64_t)fseek(stream->fp, (long)offset, w);
+}
+
+int64_t filestream_tell(RFILE *stream) {
+    if (!stream) return -1;
+    return (int64_t)ftell(stream->fp);
+}
+
+int64_t filestream_get_size(RFILE *stream) {
+    if (!stream) return -1;
+    long cur = ftell(stream->fp);
+    fseek(stream->fp, 0, SEEK_END);
+    long end = ftell(stream->fp);
+    fseek(stream->fp, cur, SEEK_SET);
+    return (int64_t)end;
+}
+
+int filestream_eof(RFILE *stream) {
+    return stream ? feof(stream->fp) : 1;
+}
+
+/* Libretro callbacks */
+static bool env_cb(unsigned cmd, void *data) {
+    switch (cmd) {
+        case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
+            enum retro_pixel_format *fmt = (enum retro_pixel_format *)data;
+            return (*fmt == RETRO_PIXEL_FORMAT_RGB565);
+        }
+        case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+            if (data) *(bool *)data = true;
+            return true;
+        case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+        case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+            if (data) *(const char **)data = ROM_DIR;
+            return true;
+        case RETRO_ENVIRONMENT_GET_VARIABLE: {
+            struct retro_variable *var = (struct retro_variable *)data;
+            if (var && var->key && strcmp(var->key, "race_language") == 0) {
+                var->value = "english";
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+static inline uint16_t swap16(uint16_t v) {
+    return (uint16_t)((v >> 8) | (v << 8));
+}
+
+static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
+    if (!data) return;
     uint16_t *dst_fb = (uint16_t *)vmupro_get_back_buffer();
-    if (!dst_fb || !src_buf) return;
+    if (!dst_fb) return;
 
-    if (!scale_1_5x) {
-        /* Centered 160x152 */
-        int start_x = (240 - NGPC_WIDTH) / 2;
-        int start_y = (240 - NGPC_HEIGHT) / 2;
-        for (int y = 0; y < NGPC_HEIGHT; y++) {
-            const uint16_t *s = src_buf + (y * NGPC_WIDTH);
-            uint16_t *d = dst_fb + ((start_y + y) * 240) + start_x;
-            memcpy(d, s, NGPC_WIDTH * 2);
+    const uint8_t *src_bytes = (const uint8_t *)data;
+    if (!g_scale_1_5x || width != 160 || height != 152) {
+        int sx = (240 - (int)width) / 2;
+        int sy = (240 - (int)height) / 2;
+        if (sx < 0) sx = 0;
+        if (sy < 0) sy = 0;
+        unsigned cw = (width > 240) ? 240 : width;
+        unsigned ch = (height > 240) ? 240 : height;
+        for (unsigned y = 0; y < ch; y++) {
+            const uint16_t *s = (const uint16_t *)(src_bytes + y * pitch);
+            uint16_t *d = dst_fb + (sy + y) * 240 + sx;
+            for (unsigned x = 0; x < cw; x++) d[x] = swap16(s[x]);
         }
     } else {
-        /* Scaled 1.5x (240x228, centered vertically at y=6) */
-        int start_y = (240 - 228) / 2;
+        int sy = 6; /* (240 - 228) / 2 */
         for (int y = 0; y < 152; y++) {
-            const uint16_t *s = src_buf + (y * 160);
-            int out_y1 = start_y + (y * 3) / 2;
-            int out_y2 = start_y + ((y * 3) + 1) / 2;
-
-            uint16_t *d1 = dst_fb + (out_y1 * 240);
-            uint16_t *d2 = (out_y2 < 240 && out_y2 != out_y1) ? (dst_fb + (out_y2 * 240)) : NULL;
-
-            /* Expand 2 source pixels into 3 destination pixels across 160 -> 240 */
+            const uint16_t *s = (const uint16_t *)(src_bytes + (size_t)y * pitch);
+            int y1 = sy + (y * 3) / 2;
+            int y2 = sy + (y * 3 + 1) / 2;
+            uint16_t *d1 = dst_fb + y1 * 240;
+            uint16_t *d2 = (y2 < 240 && y2 != y1) ? (dst_fb + y2 * 240) : NULL;
             int dx = 0;
-            for (int sx = 0; sx < 160; sx += 2) {
-                uint16_t p0 = s[sx];
-                uint16_t p1 = s[sx + 1];
-
-                d1[dx]     = p0;
-                d1[dx + 1] = p0; /* or blend */
-                d1[dx + 2] = p1;
-
-                if (d2) {
-                    d2[dx]     = p0;
-                    d2[dx + 1] = p0;
-                    d2[dx + 2] = p1;
-                }
+            for (int x = 0; x < 160; x += 2) {
+                uint16_t p0 = swap16(s[x]);
+                uint16_t p1 = swap16(s[x + 1]);
+                d1[dx] = p0; d1[dx + 1] = p0; d1[dx + 2] = p1;
+                if (d2) { d2[dx] = p0; d2[dx + 1] = p0; d2[dx + 2] = p1; }
                 dx += 3;
             }
         }
     }
-
     vmupro_push_double_buffer_frame();
 }
 
-static uint8_t read_ngpc_input(void) {
+static void audio_sample_cb(int16_t left, int16_t right) { (void)left; (void)right; }
+static size_t audio_batch_cb(const int16_t *data, size_t frames) { (void)data; return frames; }
+
+static void input_poll_cb(void) {
     vmupro_btn_read();
-    uint8_t pad = 0;
+    uint16_t bits = 0;
+    if (vmupro_btn_held(DPad_Up))    bits |= (1 << RETRO_DEVICE_ID_JOYPAD_UP);
+    if (vmupro_btn_held(DPad_Down))  bits |= (1 << RETRO_DEVICE_ID_JOYPAD_DOWN);
+    if (vmupro_btn_held(DPad_Left))  bits |= (1 << RETRO_DEVICE_ID_JOYPAD_LEFT);
+    if (vmupro_btn_held(DPad_Right)) bits |= (1 << RETRO_DEVICE_ID_JOYPAD_RIGHT);
+    if (vmupro_btn_held(Btn_A))      bits |= (1 << RETRO_DEVICE_ID_JOYPAD_A);
+    if (vmupro_btn_held(Btn_B))      bits |= (1 << RETRO_DEVICE_ID_JOYPAD_B);
+    if (vmupro_btn_held(Btn_Mode))   bits |= (1 << RETRO_DEVICE_ID_JOYPAD_START);
+    g_input_bits = bits;
+}
 
-    /* NGPC bitmask: 0=Up, 1=Down, 2=Left, 3=Right, 4=A, 5=B, 6=Option */
-    if (vmupro_btn_held(DPad_Up))    pad |= (1 << 0);
-    if (vmupro_btn_held(DPad_Down))  pad |= (1 << 1);
-    if (vmupro_btn_held(DPad_Left))  pad |= (1 << 2);
-    if (vmupro_btn_held(DPad_Right)) pad |= (1 << 3);
-    if (vmupro_btn_held(Btn_A))      pad |= (1 << 4);
-    if (vmupro_btn_held(Btn_B))      pad |= (1 << 5);
-    if (vmupro_btn_held(Btn_Mode))   pad |= (1 << 6);
-
-    return pad;
+static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
+    (void)index;
+    if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
+    return (g_input_bits & (1 << id)) ? 1 : 0;
 }
 
 void app_main(void) {
     vmupro_start_double_buffer_renderer();
+    if (!vmupro_folder_exists(ROM_DIR)) vmupro_create_folder(ROM_DIR);
 
-    /* 1. Ensure ROM directory exists */
-    if (!vmupro_folder_exists(ROM_DIR)) {
-        vmupro_create_folder(ROM_DIR);
-    }
-
-    /* 2. Launch the native VMU Pro ROM Selector */
     vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
     settings.title = "Select NGPC ROM";
     settings.rootPath = ROM_DIR;
@@ -105,53 +180,66 @@ void app_main(void) {
     vmupro_emubrowser_init(settings);
 
     char rom_path[256] = {0};
-    vmupro_emubrowser_error_t err = vmupro_emubrowser_render_contents(rom_path);
-
-    if (err != VMUPRO_EMUBROWSER_OK || strlen(rom_path) == 0) {
-        /* User canceled or no file picked */
+    if (vmupro_emubrowser_render_contents(rom_path) != VMUPRO_EMUBROWSER_OK || !rom_path[0]) {
         vmupro_stop_double_buffer_renderer();
         return;
     }
 
-    /* 3. Initialize RACE core */
+    size_t rom_sz = vmupro_get_file_size(rom_path);
+    uint8_t *rom_buf = (rom_sz != (size_t)-1 && rom_sz > 0) ? (uint8_t *)malloc(rom_sz) : NULL;
+    FILE *fp = rom_buf ? fopen(rom_path, "rb") : NULL;
+    if (!fp || fread(rom_buf, 1, rom_sz, fp) != rom_sz) {
+        if (fp) fclose(fp);
+        if (rom_buf) free(rom_buf);
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("ROM read failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(1000);
+        vmupro_stop_double_buffer_renderer();
+        return;
+    }
+    fclose(fp);
+
+    retro_set_environment(env_cb);
+    retro_set_video_refresh(video_cb);
+    retro_set_audio_sample(audio_sample_cb);
+    retro_set_audio_sample_batch(audio_batch_cb);
+    retro_set_input_poll(input_poll_cb);
+    retro_set_input_state(input_state_cb);
+    retro_init();
+
+    struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
+    bool ok = retro_load_game(&game);
+    free(rom_buf);
+
+    if (!ok) {
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("Unsupported ROM!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(1000);
+        retro_deinit();
+        vmupro_stop_double_buffer_renderer();
+        return;
+    }
+
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
-    vmupro_set_font(VMUPRO_FONT_SMALL);
-    vmupro_draw_text("Loading ROM...", 10, 110, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 
-    if (emu_init() != 0 || emu_load_rom(rom_path) != 0) {
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_draw_text("Failed to load ROM!", 10, 100, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text("Press B to exit", 10, 120, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-
-        while (true) {
-            vmupro_btn_read();
-            if (vmupro_btn_pressed(Btn_B)) break;
-            vmupro_sleep_ms(33);
-        }
-        vmupro_stop_double_buffer_renderer();
-        return;
-    }
-
-    /* 4. Emulation Loop (60 FPS) */
-    vmupro_display_clear(VMUPRO_COLOR_BLACK);
     while (g_running) {
-        uint8_t input = read_ngpc_input();
-        emu_set_input(input);
-
-        /* Sleep button toggles 1.5x full screen scaling */
-        if (vmupro_btn_pressed(Btn_Sleep)) {
+        retro_run();
+        if (vmupro_btn_held(Btn_Bottom) && vmupro_btn_pressed(Btn_B)) {
+            g_running = false;
+        } else if (vmupro_btn_pressed(Btn_Bottom)) {
             g_scale_1_5x = !g_scale_1_5x;
             vmupro_display_clear(VMUPRO_COLOR_BLACK);
         }
-
-        emu_execute_frame();
-        render_screen(ngpc_screen_buffer, g_scale_1_5x);
-
-        vmupro_sleep_ms(16); /* ~60 FPS */
+        vmupro_sleep_ms(16);
     }
 
+    retro_unload_game();
+    retro_deinit();
     vmupro_stop_double_buffer_renderer();
 }
 /* END OF MAIN.C */
