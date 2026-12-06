@@ -15,24 +15,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Fetch SDK and RACE core
+      - name: Inspect RACE arrays and libc calls
         shell: bash
         run: |
-          rm -rf vmupro-sdk main/race
-          git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
+          rm -rf main/race
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-
-      - name: Compile and Inspect Sizes + Symbols
-        shell: bash
-        run: |
-          source /opt/esp/idf/export.sh
-          rm -f sdkconfig
-          idf.py set-target esp32s3
-          idf.py build || true
-          echo "=== LARGE ARRAYS ==="
-          grep -rn -E "\[[0-9]{6,}|\[0x[0-9a-fA-F]{5,}|mainrom|realrom" main/race/*.c main/race/*.h || true
-          echo "=== SIZE PER OBJ ==="
-          xtensa-esp32s3-elf-size build/esp-idf/main/libmain.a || true
-          echo "=== UNIQUE UND SYMBOLS ==="
-          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a | grep " U " | sort -u || true
-          echo "=== END INSPECT ==="
+          echo "=== RACE-MEMORY.C ==="
+          sed -n '1,80p' main/race/race-memory.c
+          echo "=== RACE-MEMORY.H ==="
+          sed -n '35,90p' main/race/race-memory.h
+          echo "=== NEOPOPSOUND.C ==="
+          sed -n '1,90p' main/race/neopopsound.c
+          echo "=== GRAPHICS.C ==="
+          sed -n '1,90p' main/race/graphics.c
+          echo "=== LIBC CALLS ==="
+          grep -rn -E "atoi|feof|ldiv|localtime|time\(|snprintf|sprintf|strcat|strcpy|strncmp|memmove" main/race/*.c main/race/libretro/*.c main/race/deps/blip/*.c || true
+          echo "=== END ==="
