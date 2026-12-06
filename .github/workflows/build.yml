@@ -21,38 +21,17 @@ jobs:
           rm -rf vmupro-sdk main/race
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-          echo "=== main/ files ==="
-          ls -la main/
-          echo "=== RACE Makefile.common ==="
-          cat main/race/Makefile.common
+          echo "=== LARGE ARRAYS IN RACE ==="
+          grep -rn -E "\[[0-9]{6,}|\[0x[0-9a-fA-F]{5,}|mainrom|realrom" main/race/*.c main/race/*.h || true
 
-      - name: Prepare 76x76 icon.bmp
-        shell: bash
-        run: |
-          if [ -f icon.png ] || [ -f icon.PNG ]; then
-            python3 -m venv /tmp/iconv
-            /tmp/iconv/bin/pip install -q pillow
-            /tmp/iconv/bin/python -c "import os; from PIL import Image; s='icon.png' if os.path.exists('icon.png') else 'icon.PNG'; im=Image.open(s).convert('RGBA'); im.thumbnail((76,76),Image.Resampling.LANCZOS); c=Image.new('RGBA',(76,76),(0,0,0,255)); c.alpha_composite(im,((76-im.width)//2,(76-im.height)//2)); c.convert('RGB').save('icon.bmp',format='BMP')"
-          else
-            cp vmupro-sdk/examples/network/icon.bmp icon.bmp
-          fi
-
-      - name: Compile and Package .vmupack
+      - name: Compile and Inspect Symbols
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
-          mkdir -p out
           rm -f sdkconfig
           idf.py set-target esp32s3
-          idf.py build
+          idf.py build || true
+          echo "=== TOP 20 LARGEST SYMBOLS ==="
+          xtensa-esp32s3-elf-nm --size-sort -r build/esp-idf/main/libmain.a | head -n 20 || true
           echo "=== LIBMAIN UND SYMBOLS ==="
           xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
-          chmod +x vmupro-sdk/tools/packer/packer.sh
-          vmupro-sdk/tools/packer/packer.sh --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
-          cp vmupro_ngpc.vmupack out/ngpc.vmupack
-
-      - name: Upload ngpc.vmupack
-        uses: actions/upload-artifact@v4
-        with:
-          name: ngpc-vmupack
-          path: "out/ngpc.vmupack"
