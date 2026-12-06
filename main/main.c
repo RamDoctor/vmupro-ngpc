@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 #include "vmupro_sdk.h"
 #include "libretro.h"
@@ -14,7 +15,95 @@ static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 
-/* Lightweight filestream_* implementation backed by VMUPro stdio (/sdcard) */
+/* --- Embedded Libc implementations required by RACE core --- */
+int atoi(const char *s) {
+    int v = 0, sign = 1;
+    while (*s == ' ' || *s == '\t') s++;
+    if (*s == '-') { sign = -1; s++; } else if (*s == '+') s++;
+    while (*s >= '0' && *s <= '9') v = v * 10 + (*s++ - '0');
+    return v * sign;
+}
+
+char *strcpy(char *dest, const char *src) {
+    char *d = dest;
+    while ((*d++ = *src++));
+    return dest;
+}
+
+char *strcat(char *dest, const char *src) {
+    char *d = dest;
+    while (*d) d++;
+    while ((*d++ = *src++));
+    return dest;
+}
+
+int strncmp(const char *s1, const char *s2, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)s2[i];
+        if (!s1[i]) return 0;
+    }
+    return 0;
+}
+
+void *memmove(void *dest, const void *src, size_t n) {
+    unsigned char *d = (unsigned char *)dest;
+    const unsigned char *s = (const unsigned char *)src;
+    if (d < s) {
+        for (size_t i = 0; i < n; i++) d[i] = s[i];
+    } else if (d > s) {
+        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    }
+    return dest;
+}
+
+typedef struct { long quot; long rem; } my_ldiv_t;
+my_ldiv_t ldiv(long numer, long denom) {
+    my_ldiv_t r;
+    r.quot = (denom != 0) ? (numer / denom) : 0;
+    r.rem  = (denom != 0) ? (numer % denom) : 0;
+    return r;
+}
+
+long time(long *tloc) {
+    long t = 1700000000L;
+    if (tloc) *tloc = t;
+    return t;
+}
+
+struct tm {
+    int tm_sec; int tm_min; int tm_hour;
+    int tm_mday; int tm_mon; int tm_year;
+    int tm_wday; int tm_yday; int tm_isdst;
+};
+
+struct tm *localtime(const long *timep) {
+    (void)timep;
+    static struct tm t = {
+        .tm_sec = 0, .tm_min = 0, .tm_hour = 12,
+        .tm_mday = 1, .tm_mon = 0, .tm_year = 126,
+        .tm_wday = 0, .tm_yday = 0, .tm_isdst = 0
+    };
+    return &t;
+}
+
+int sprintf(char *str, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    /* VMUPro snprintf format takes variable arguments */
+    int r = vmupro_snprintf(str, 256, format, args);
+    va_end(args);
+    return r;
+}
+
+int snprintf(char *str, size_t size, const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int r = vmupro_snprintf(str, size, format, args);
+    va_end(args);
+    return r;
+}
+
+/* --- Filestream implementation for Libretro VFS --- */
 struct RFILE {
     FILE *fp;
 };
@@ -72,10 +161,11 @@ int64_t filestream_get_size(RFILE *stream) {
 }
 
 int filestream_eof(RFILE *stream) {
-    return stream ? feof(stream->fp) : 1;
+    if (!stream) return 1;
+    return (ftell(stream->fp) >= filestream_get_size(stream)) ? 1 : 0;
 }
 
-/* Libretro callbacks */
+/* --- Libretro Callbacks --- */
 static bool env_cb(unsigned cmd, void *data) {
     switch (cmd) {
         case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
@@ -125,7 +215,7 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
             for (unsigned x = 0; x < cw; x++) d[x] = swap16(s[x]);
         }
     } else {
-        int sy = 6; /* (240 - 228) / 2 */
+        int sy = 6; /* Centered vertically: (240 - 228) / 2 */
         for (int y = 0; y < 152; y++) {
             const uint16_t *s = (const uint16_t *)(src_bytes + (size_t)y * pitch);
             int y1 = sy + (y * 3) / 2;
