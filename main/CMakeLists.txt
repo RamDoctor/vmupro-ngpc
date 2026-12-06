@@ -5,7 +5,6 @@ idf_component_register(
         "race/graphics.c"
         "race/main.c"
         "race/flash.c"
-        "race/input.c"
         "race/libretro/libretro.c"
         "race/libretro/log.c"
         "race/race-memory.c"
