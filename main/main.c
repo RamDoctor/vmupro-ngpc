@@ -85,6 +85,8 @@ struct RFILE {
     FILE *fp;
 };
 
+void filestream_vfs_init(void *vfs_info) {
+    (void)vfs_info;
 RFILE *filestream_open(const char *path, unsigned mode, unsigned hints) {
     (void)hints;
     const char *m = "rb";
