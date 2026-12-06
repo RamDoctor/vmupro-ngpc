@@ -46,6 +46,8 @@ jobs:
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
+          echo "=== LIBMAIN UND SYMBOLS ==="
+          xtensa-esp32s3-elf-nm -u build/esp-idf/main/libmain.a || true
           chmod +x vmupro-sdk/tools/packer/packer.sh
           vmupro-sdk/tools/packer/packer.sh --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
           cp vmupro_ngpc.vmupack out/ngpc.vmupack
