@@ -45,9 +45,13 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
           alloc_code = """
+          extern unsigned char *mame4all_cz80_rom;
+          extern unsigned char *mame4all_cz80_ram;
           if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
           if (!mainrom) mainrom = (unsigned char *)calloc(1, MAINROM_SIZE_MAX);
           if (!cpurom)  cpurom  = (unsigned char *)calloc(1, 256*1024);
+          mame4all_cz80_rom = mainram + 0x3000;
+          mame4all_cz80_ram = mainram + 0x3000;
           """
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f:
@@ -97,6 +101,15 @@ jobs:
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
           with open(lr_path, "w") as f:
+              f.write(s)
+
+          # 5. Patch cz80_support.c (initialize pointers to NULL instead of non-constant &mainram)
+          cz_path = "main/race/cz80_support.c"
+          with open(cz_path, "r") as f:
+              s = f.read()
+          s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
+          s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
+          with open(cz_path, "w") as f:
               f.write(s)
 
           print("Successfully patched RACE for PSRAM allocation and VMUPro APIs.")
