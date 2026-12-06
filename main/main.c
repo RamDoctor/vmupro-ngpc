@@ -295,38 +295,42 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
 }
 
 void app_main(void) {
-    vmupro_start_double_buffer_renderer();
     if (!vmupro_folder_exists(ROM_DIR)) vmupro_create_folder(ROM_DIR);
 
+    /* Run emubrowser BEFORE starting double-buffer renderer */
     vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
     settings.title = "Select NGPC ROM";
     settings.rootPath = ROM_DIR;
-    settings.filterExtension = ".ngc,.ngp";
+    settings.filterExtension = "*";
     settings.showFiles = true;
     settings.showFolders = true;
     vmupro_emubrowser_init(settings);
 
     char rom_path[256] = {0};
-    if (vmupro_emubrowser_render_contents(rom_path) != VMUPRO_EMUBROWSER_OK || !rom_path[0]) {
+    vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
+
+    vmupro_start_double_buffer_renderer();
+
+    if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) {
+        if (b_err != VMUPRO_EMUBROWSER_OK) {
+            char msg[48];
+            vmupro_snprintf(msg, sizeof(msg), "No ROMs / err=%d", (int)b_err);
+            vmupro_display_clear(VMUPRO_COLOR_BLACK);
+            vmupro_set_font(VMUPRO_FONT_SMALL);
+            vmupro_draw_text(msg, 12, 95, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
+            vmupro_draw_text("Put .ngc in /roms/ngpc", 12, 115, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
+            vmupro_push_double_buffer_frame();
+            vmupro_sleep_ms(1000);
+            vmupro_sleep_ms(1000);
+        }
         vmupro_stop_double_buffer_renderer();
         return;
     }
 
-    size_t rom_sz = vmupro_get_file_size(rom_path);
-    uint8_t *rom_buf = (rom_sz != (size_t)-1 && rom_sz > 0) ? (uint8_t *)malloc(rom_sz) : NULL;
-    FILE *fp = rom_buf ? fopen(rom_path, "rb") : NULL;
-    if (!fp || fread(rom_buf, 1, rom_sz, fp) != rom_sz) {
-        if (fp) fclose(fp);
-        if (rom_buf) free(rom_buf);
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("ROM read failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1000);
-        vmupro_stop_double_buffer_renderer();
-        return;
-    }
-    fclose(fp);
+    vmupro_display_clear(VMUPRO_COLOR_BLACK);
+    vmupro_set_font(VMUPRO_FONT_SMALL);
+    vmupro_draw_text("Loading NGPC ROM...", 16, 110, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+    vmupro_push_double_buffer_frame();
 
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
@@ -336,9 +340,9 @@ void app_main(void) {
     retro_set_input_state(input_state_cb);
     retro_init();
 
-    struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
+    /* Pass path with data=NULL so RACE loads directly into mainrom without duplicate RAM */
+    struct retro_game_info game = { .path = rom_path, .data = NULL, .size = 0, .meta = NULL };
     bool ok = retro_load_game(&game);
-    free(rom_buf);
 
     if (!ok) {
         vmupro_display_clear(VMUPRO_COLOR_BLACK);
