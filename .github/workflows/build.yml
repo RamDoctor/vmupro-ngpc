@@ -15,19 +15,104 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Inspect RACE arrays and libc calls
+      - name: Fetch SDK and RACE core
         shell: bash
         run: |
-          rm -rf main/race
+          rm -rf vmupro-sdk main/race
+          git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-          echo "=== RACE-MEMORY.C ==="
-          sed -n '1,80p' main/race/race-memory.c
-          echo "=== RACE-MEMORY.H ==="
-          sed -n '35,90p' main/race/race-memory.h
-          echo "=== NEOPOPSOUND.C ==="
-          sed -n '1,90p' main/race/neopopsound.c
-          echo "=== GRAPHICS.C ==="
-          sed -n '1,90p' main/race/graphics.c
-          echo "=== LIBC CALLS ==="
-          grep -rn -E "atoi|feof|ldiv|localtime|time\(|snprintf|sprintf|strcat|strcpy|strncmp|memmove" main/race/*.c main/race/libretro/*.c main/race/deps/blip/*.c || true
-          echo "=== END ==="
+
+      - name: Patch RACE to allocate large arrays from PSRAM
+        shell: bash
+        run: |
+          python3 - << 'PYEOF'
+          import re
+
+          # 1. Patch race-memory.h
+          h_path = "main/race/race-memory.h"
+          with open(h_path, "r") as f:
+              s = f.read()
+          s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
+          s = s.replace("extern unsigned char mainrom[];", "extern unsigned char *mainrom;")
+          s = s.replace("extern unsigned char cpurom[];", "extern unsigned char *cpurom;")
+          with open(h_path, "w") as f:
+              f.write(s)
+
+          # 2. Patch race-memory.c
+          c_path = "main/race/race-memory.c"
+          with open(c_path, "r") as f:
+              s = f.read()
+          s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
+          s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
+          s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
+
+          alloc_code = """
+          if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
+          if (!mainrom) mainrom = (unsigned char *)calloc(1, MAINROM_SIZE_MAX);
+          if (!cpurom)  cpurom  = (unsigned char *)calloc(1, 256*1024);
+          """
+          s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
+          with open(c_path, "w") as f:
+              f.write(s)
+
+          # 3. Patch neopopsound.c (dacBufferL: 512 KB)
+          snd_path = "main/race/neopopsound.c"
+          with open(snd_path, "r") as f:
+              s = f.read()
+          s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
+          alloc_snd = "\n   if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));\n"
+          s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
+          with open(snd_path, "w") as f:
+              f.write(s)
+
+          # 4. Patch graphics.h & graphics.c (totalpalette: 128 KB)
+          gh_path = "main/race/graphics.h"
+          if re.search(r'totalpalette', open(gh_path).read()):
+              with open(gh_path, "r") as f:
+                  s = f.read()
+              s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
+              with open(gh_path, "w") as f:
+                  f.write(s)
+
+          gc_path = "main/race/graphics.c"
+          with open(gc_path, "r") as f:
+              s = f.read()
+          s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
+          alloc_pal = "\n   if (!totalpalette) totalpalette = (int *)calloc(32*32*32, sizeof(int));\n"
+          s = s.replace("void graphics_init(void)\n{", "void graphics_init(void)\n{" + alloc_pal)
+          with open(gc_path, "w") as f:
+              f.write(s)
+
+          print("Successfully patched RACE memory arrays to dynamic PSRAM pointers.")
+          PYEOF
+
+      - name: Prepare 76x76 icon.bmp
+        shell: bash
+        run: |
+          if [ -f icon.png ] || [ -f icon.PNG ]; then
+            python3 -m venv /tmp/iconv
+            /tmp/iconv/bin/pip install -q pillow
+            /tmp/iconv/bin/python -c "import os; from PIL import Image; s='icon.png' if os.path.exists('icon.png') else 'icon.PNG'; im=Image.open(s).convert('RGBA'); im.thumbnail((76,76),Image.Resampling.LANCZOS); c=Image.new('RGBA',(76,76),(0,0,0,255)); c.alpha_composite(im,((76-im.width)//2,(76-im.height)//2)); c.convert('RGB').save('icon.bmp',format='BMP')"
+          else
+            cp vmupro-sdk/examples/network/icon.bmp icon.bmp
+          fi
+
+      - name: Compile and Package .vmupack
+        shell: bash
+        run: |
+          source /opt/esp/idf/export.sh
+          mkdir -p out
+          rm -f sdkconfig
+          idf.py set-target esp32s3
+          idf.py build
+          echo "=== APP.ELF UND SYMBOLS ==="
+          find build -maxdepth 1 -name "*.app.elf" -exec xtensa-esp32s3-elf-readelf -Ws {} + | grep "UND" || true
+          chmod +x vmupro-sdk/tools/packer/packer.sh
+          vmupro-sdk/tools/packer/packer.sh --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
+          cp vmupro_ngpc.vmupack out/ngpc.vmupack
+
+      - name: Upload ngpc.vmupack
+        uses: actions/upload-artifact@v4
+        with:
+          name: ngpc-vmupack
+          path: "out/ngpc.vmupack"
