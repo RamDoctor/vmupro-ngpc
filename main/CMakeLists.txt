@@ -1,21 +1,23 @@
+set(RACE_SRCS
+    "race/tlcs900h.c"
+    "race/graphics.c"
+    "race/main.c"
+    "race/flash.c"
+    "race/libretro/libretro.c"
+    "race/libretro/log.c"
+    "race/race-memory.c"
+    "race/ngpBios.c"
+    "race/state.c"
+    "race/sound.c"
+    "race/neopopsound.c"
+    "race/neopop_blip.c"
+    "race/deps/blip/Blip_Buffer.c"
+    "race/cz80.c"
+    "race/cz80_support.c"
+)
+
 idf_component_register(
-    SRCS
-        "main.c"
-        "race/tlcs900h.c"
-        "race/graphics.c"
-        "race/main.c"
-        "race/flash.c"
-        "race/libretro/libretro.c"
-        "race/libretro/log.c"
-        "race/race-memory.c"
-        "race/ngpBios.c"
-        "race/state.c"
-        "race/sound.c"
-        "race/neopopsound.c"
-        "race/neopop_blip.c"
-        "race/deps/blip/Blip_Buffer.c"
-        "race/cz80.c"
-        "race/cz80_support.c"
+    SRCS "main.c" ${RACE_SRCS}
     INCLUDE_DIRS
         "."
         "race"
@@ -25,6 +27,9 @@ idf_component_register(
 )
 
 if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    set_source_files_properties(${RACE_SRCS} PROPERTIES
+        COMPILE_DEFINITIONS "malloc=race_malloc;calloc=race_calloc;realloc=race_realloc;free=race_free"
+    )
     file(GLOB LIBGCC_OBJS "${CMAKE_CURRENT_LIST_DIR}/libgcc_objs/*.o")
     if(LIBGCC_OBJS)
         set_source_files_properties(${LIBGCC_OBJS} PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
