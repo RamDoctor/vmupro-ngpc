@@ -18,7 +18,7 @@ jobs:
       - name: Fetch SDK and RACE core
         shell: bash
         run: |
-          rm -rf vmupro-sdk main/race
+          rm -rf vmupro-sdk main/race main/libgcc_objs
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
 
@@ -28,7 +28,7 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h & race-memory.c (move 4.5MB BSS to PSRAM calloc)
+          # 1. Patch race-memory.h & race-memory.c
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f:
               s = f.read()
@@ -57,7 +57,7 @@ jobs:
           with open(c_path, "w") as f:
               f.write(s)
 
-          # 2. Patch neopopsound.c (move 512KB DAC buffer to PSRAM)
+          # 2. Patch neopopsound.c
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f:
               s = f.read()
@@ -67,7 +67,7 @@ jobs:
           with open(snd_path, "w") as f:
               f.write(s)
 
-          # 3. Patch graphics.h & graphics.c (move 128KB palette to PSRAM)
+          # 3. Patch graphics.h & graphics.c
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f:
@@ -85,7 +85,7 @@ jobs:
           with open(gc_path, "w") as f:
               f.write(s)
 
-          # 4. Route sprintf/snprintf in RACE directly to vmupro_snprintf
+          # 4. Route sprintf/snprintf to vmupro_snprintf
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f:
               s = f.read()
@@ -103,7 +103,7 @@ jobs:
           with open(lr_path, "w") as f:
               f.write(s)
 
-          # 5. Patch cz80_support.c (initialize pointers to NULL instead of non-constant &mainram)
+          # 5. Patch cz80_support.c
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f:
               s = f.read()
@@ -111,8 +111,6 @@ jobs:
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f:
               f.write(s)
-
-          print("Successfully patched RACE for PSRAM allocation and VMUPro APIs.")
           PYEOF
 
       - name: Prepare 76x76 icon.bmp
@@ -131,6 +129,41 @@ jobs:
         run: |
           source /opt/esp/idf/export.sh
           mkdir -p out
+
+          # Bundle only the needed libgcc soft-float/divdi3 objects directly into main
+          python3 - << 'PYEOF'
+          import os, glob, shutil, subprocess
+          libgcc = subprocess.check_output(["xtensa-esp32s3-elf-gcc", "-print-libgcc-file-name"], text=True).strip()
+          os.makedirs("/tmp/lgcc", exist_ok=True)
+          subprocess.check_call(["xtensa-esp32s3-elf-ar", "x", libgcc], cwd="/tmp/lgcc")
+          sym_to_obj, obj_undefs = {}, {}
+          for obj in glob.glob("/tmp/lgcc/*.o"):
+              out = subprocess.check_output(["xtensa-esp32s3-elf-nm", obj], text=True)
+              undefs = set()
+              for line in out.splitlines():
+                  parts = line.split()
+                  if len(parts) == 2 and parts[0] == "U":
+                      undefs.add(parts[1])
+                  elif len(parts) == 3 and parts[1] in ("T", "D", "R", "B", "W"):
+                      sym_to_obj[parts[2]] = obj
+              obj_undefs[obj] = undefs
+          needed = ["__divdi3", "__floatsidf", "__fixunsdfsi", "__adddf3", "__fixdfsi",
+                    "__divdf3", "__muldf3", "__fixdfdi", "__gedf2", "__subdf3"]
+          selected, queue = set(), list(needed)
+          while queue:
+              sym = queue.pop(0)
+              obj = sym_to_obj.get(sym)
+              if obj and obj not in selected:
+                  selected.add(obj)
+                  for u in obj_undefs[obj]:
+                      if u in sym_to_obj:
+                          queue.append(u)
+          os.makedirs("main/libgcc_objs", exist_ok=True)
+          for obj in sorted(selected):
+              shutil.copy(obj, "main/libgcc_objs/")
+          print("Bundled libgcc objs:", [os.path.basename(x) for x in sorted(selected)])
+          PYEOF
+
           rm -f sdkconfig
           idf.py set-target esp32s3
           idf.py build
