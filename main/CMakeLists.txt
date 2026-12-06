@@ -1,21 +1,32 @@
-file(GLOB RACE_SRCS
-    "race/tlcs900h.c"
-    "race/race-memory.c"
-    "race/ngpBios.c"
-    "race/graphics.c"
-    "race/sound.c"
-    "race/cz80/cz80.c"
-    "race/flash.c"
-    "race/input.c"
-)
-
 idf_component_register(
-    SRCS "main.c" ${RACE_SRCS}
-    INCLUDE_DIRS "." "race" "race/cz80"
+    SRCS
+        "main.c"
+        "race/race-globals.cpp"
+        "race/tlcs900h.c"
+        "race/graphics.c"
+        "race/main.c"
+        "race/flash.c"
+        "race/input.c"
+        "race/libretro/libretro.c"
+        "race/libretro/log.c"
+        "race/race-memory.c"
+        "race/ngpBios.c"
+        "race/state.c"
+        "race/sound.c"
+        "race/neopopsound.c"
+        "race/cz80.c"
+        "race/cz80_support.c"
+    INCLUDE_DIRS
+        "."
+        "race"
+        "race/libretro"
+        "race/libretro-common/include"
 )
 
-# Strip full IDF runtime and compile with performance flags
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -nostartfiles -nostdlib -fno-builtin
-    -DNDEBUG -O3 -Wno-unused-function -Wno-unused-variable -Wno-format
+    -DNDEBUG -O3
+    -DCZ80 -D__LIBRETRO__ -D_MAX_PATH=2048 -DHOST_FPS=60
+    -Wno-unused-function -Wno-unused-variable -Wno-format -Wno-sign-compare
+    $<$<COMPILE_LANGUAGE:CXX>:-fpermissive>
 )
