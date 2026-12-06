@@ -28,19 +28,15 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h & race-memory.c
           h_path = "main/race/race-memory.h"
-          with open(h_path, "r") as f:
-              s = f.read()
+          with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
           s = s.replace("extern unsigned char mainrom[];", "extern unsigned char *mainrom;")
           s = s.replace("extern unsigned char cpurom[];", "extern unsigned char *cpurom;")
-          with open(h_path, "w") as f:
-              f.write(s)
+          with open(h_path, "w") as f: f.write(s)
 
           c_path = "main/race/race-memory.c"
-          with open(c_path, "r") as f:
-              s = f.read()
+          with open(c_path, "r") as f: s = f.read()
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
@@ -54,63 +50,46 @@ jobs:
           mame4all_cz80_ram = mainram + 0x3000;
           """
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
-          with open(c_path, "w") as f:
-              f.write(s)
+          with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch neopopsound.c
           snd_path = "main/race/neopopsound.c"
-          with open(snd_path, "r") as f:
-              s = f.read()
+          with open(snd_path, "r") as f: s = f.read()
           s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
           alloc_snd = "\n   if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));\n"
           s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
-          with open(snd_path, "w") as f:
-              f.write(s)
+          with open(snd_path, "w") as f: f.write(s)
 
-          # 3. Patch graphics.h & graphics.c
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
-              with open(gh_path, "r") as f:
-                  s = f.read()
+              with open(gh_path, "r") as f: s = f.read()
               s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
-              with open(gh_path, "w") as f:
-                  f.write(s)
+              with open(gh_path, "w") as f: f.write(s)
 
           gc_path = "main/race/graphics.c"
-          with open(gc_path, "r") as f:
-              s = f.read()
+          with open(gc_path, "r") as f: s = f.read()
           s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
           alloc_pal = "\n   if (!totalpalette) totalpalette = (int *)calloc(32*32*32, sizeof(int));\n"
           s = s.replace("void graphics_init(void)\n{", "void graphics_init(void)\n{" + alloc_pal)
-          with open(gc_path, "w") as f:
-              f.write(s)
+          with open(gc_path, "w") as f: f.write(s)
 
-          # 4. Route sprintf/snprintf to vmupro_snprintf
           tlcs_path = "main/race/tlcs900h.c"
-          with open(tlcs_path, "r") as f:
-              s = f.read()
+          with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
           s = re.sub(r'sprintf\s*\(\s*tz\s*,', 'vmupro_snprintf(tz, 32,', s)
-          with open(tlcs_path, "w") as f:
-              f.write(s)
+          with open(tlcs_path, "w") as f: f.write(s)
 
           lr_path = "main/race/libretro/libretro.c"
-          with open(lr_path, "r") as f:
-              s = f.read()
+          with open(lr_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
-          with open(lr_path, "w") as f:
-              f.write(s)
+          with open(lr_path, "w") as f: f.write(s)
 
-          # 5. Patch cz80_support.c
           cz_path = "main/race/cz80_support.c"
-          with open(cz_path, "r") as f:
-              s = f.read()
+          with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
-          with open(cz_path, "w") as f:
-              f.write(s)
+          with open(cz_path, "w") as f: f.write(s)
           PYEOF
 
       - name: Prepare 76x76 icon.bmp
@@ -124,13 +103,16 @@ jobs:
             cp vmupro-sdk/examples/network/icon.bmp icon.bmp
           fi
 
-      - name: Compile and Package .vmupack
+      - name: Compile ngpc.vmupack and 3 symbol tests (elf_loader 1.0.0)
         shell: bash
         run: |
           source /opt/esp/idf/export.sh
-          mkdir -p out
+          ROOT="$(pwd)"
+          SDK_C="$ROOT/vmupro-sdk/sdk/c"
+          PACKER="$ROOT/vmupro-sdk/tools/packer/packer.sh"
+          chmod +x "$PACKER"
+          mkdir -p "$ROOT/out"
 
-          # Bundle only the needed libgcc soft-float/divdi3 objects directly into main
           python3 - << 'PYEOF'
           import os, glob, shutil, subprocess
           libgcc = subprocess.check_output(["xtensa-esp32s3-elf-gcc", "-print-libgcc-file-name"], text=True).strip()
@@ -142,10 +124,8 @@ jobs:
               undefs = set()
               for line in out.splitlines():
                   parts = line.split()
-                  if len(parts) == 2 and parts[0] == "U":
-                      undefs.add(parts[1])
-                  elif len(parts) == 3 and parts[1] in ("T", "D", "R", "B", "W"):
-                      sym_to_obj[parts[2]] = obj
+                  if len(parts) == 2 and parts[0] == "U": undefs.add(parts[1])
+                  elif len(parts) == 3 and parts[1] in ("T", "D", "R", "B", "W"): sym_to_obj[parts[2]] = obj
               obj_undefs[obj] = undefs
           needed = ["__divdi3", "__floatsidf", "__fixunsdfsi", "__adddf3", "__fixdfsi",
                     "__divdf3", "__muldf3", "__fixdfdi", "__gedf2", "__subdf3"]
@@ -156,25 +136,81 @@ jobs:
               if obj and obj not in selected:
                   selected.add(obj)
                   for u in obj_undefs[obj]:
-                      if u in sym_to_obj:
-                          queue.append(u)
+                      if u in sym_to_obj: queue.append(u)
           os.makedirs("main/libgcc_objs", exist_ok=True)
-          for obj in sorted(selected):
-              shutil.copy(obj, "main/libgcc_objs/")
-          print("Bundled libgcc objs:", [os.path.basename(x) for x in sorted(selected)])
+          for obj in sorted(selected): shutil.copy(obj, "main/libgcc_objs/")
           PYEOF
 
-          rm -f sdkconfig
+          rm -f sdkconfig dependencies.lock
           idf.py set-target esp32s3
           idf.py build
-          echo "=== APP.ELF UND SYMBOLS ==="
-          find build -maxdepth 1 -name "*.app.elf" -exec xtensa-esp32s3-elf-readelf -Ws {} + | grep "UND" || true
-          chmod +x vmupro-sdk/tools/packer/packer.sh
-          vmupro-sdk/tools/packer/packer.sh --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
-          cp vmupro_ngpc.vmupack out/ngpc.vmupack
+          "$PACKER" --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
+          cp vmupro_ngpc.vmupack "$ROOT/out/ngpc.vmupack"
 
-      - name: Upload ngpc.vmupack
+          # T1: strtol + calloc + realloc
+          rm -rf /tmp/t1 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t1
+          cp "$ROOT/main/idf_component.yml" /tmp/t1/main/
+          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t1/CMakeLists.txt
+          sed -i 's/"Network Example"/"T1 Stdlib"/g' /tmp/t1/metadata.json
+          cat << 'EOF' > /tmp/t1/main/network.c
+          #include <stdlib.h>
+          #include "vmupro_sdk.h"
+          void app_main(void){
+              vmupro_start_double_buffer_renderer();
+              long v=strtol("123",NULL,10); char *p=calloc(4,4); p=realloc(p,32); if(p) free(p); (void)v;
+              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
+              vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_set_font(VMUPRO_FONT_SMALL);
+              vmupro_draw_text("T1 Stdlib OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
+              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
+              vmupro_stop_double_buffer_renderer();
+          }
+          EOF
+          (cd /tmp/t1 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
+          cp /tmp/t1/network_example.vmupack "$ROOT/out/T1_Stdlib.vmupack"
+
+          # T2: vmupro_get_back_buffer
+          rm -rf /tmp/t2 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t2
+          cp "$ROOT/main/idf_component.yml" /tmp/t2/main/
+          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t2/CMakeLists.txt
+          sed -i 's/"Network Example"/"T2 BackBuf"/g' /tmp/t2/metadata.json
+          cat << 'EOF' > /tmp/t2/main/network.c
+          #include "vmupro_sdk.h"
+          void app_main(void){
+              vmupro_start_double_buffer_renderer();
+              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
+              vmupro_display_clear(VMUPRO_COLOR_BLACK);
+              uint8_t *fb=vmupro_get_back_buffer(); (void)fb;
+              vmupro_set_font(VMUPRO_FONT_SMALL);
+              vmupro_draw_text("T2 BackBuf OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
+              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
+              vmupro_stop_double_buffer_renderer();
+          }
+          EOF
+          (cd /tmp/t2 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
+          cp /tmp/t2/network_example.vmupack "$ROOT/out/T2_BackBuf.vmupack"
+
+          # T3: emubrowser
+          rm -rf /tmp/t3 && cp -r "$ROOT/vmupro-sdk/examples/network" /tmp/t3
+          cp "$ROOT/main/idf_component.yml" /tmp/t3/main/
+          sed -i "s|\${CMAKE_CURRENT_LIST_DIR}/../../sdk/c|$SDK_C|g" /tmp/t3/CMakeLists.txt
+          sed -i 's/"Network Example"/"T3 EmuBrowser"/g' /tmp/t3/metadata.json
+          cat << 'EOF' > /tmp/t3/main/network.c
+          #include "vmupro_sdk.h"
+          void app_main(void){
+              vmupro_start_double_buffer_renderer();
+              if(0){ vmupro_emubrowser_settings_t s=vmupro_emubrowser_defaults(); char p[256]; vmupro_emubrowser_init(s); vmupro_emubrowser_render_contents(p); }
+              while(1){ vmupro_btn_read(); if(vmupro_btn_pressed(Btn_B)) break;
+              vmupro_display_clear(VMUPRO_COLOR_BLACK); vmupro_set_font(VMUPRO_FONT_SMALL);
+              vmupro_draw_text("T3 Browser OK!",20,100,VMUPRO_COLOR_VMUGREEN,VMUPRO_COLOR_BLACK);
+              vmupro_push_double_buffer_frame(); vmupro_sleep_ms(33); }
+              vmupro_stop_double_buffer_renderer();
+          }
+          EOF
+          (cd /tmp/t3 && idf.py set-target esp32s3 && idf.py build && "$PACKER" --appname network_example --icon icon.bmp --meta ./metadata.json --debug true)
+          cp /tmp/t3/network_example.vmupack "$ROOT/out/T3_EmuBrowser.vmupack"
+
+      - name: Upload ngpc and test .vmupacks
         uses: actions/upload-artifact@v4
         with:
           name: ngpc-vmupack
-          path: "out/ngpc.vmupack"
+          path: "out/*.vmupack"
