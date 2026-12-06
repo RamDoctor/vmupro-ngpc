@@ -22,13 +22,13 @@ jobs:
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
 
-      - name: Patch RACE to allocate large arrays from PSRAM
+      - name: Patch RACE for PSRAM and VMUPro APIs
         shell: bash
         run: |
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h
+          # 1. Patch race-memory.h & race-memory.c (move 4.5MB BSS to PSRAM calloc)
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f:
               s = f.read()
@@ -38,14 +38,12 @@ jobs:
           with open(h_path, "w") as f:
               f.write(s)
 
-          # 2. Patch race-memory.c
           c_path = "main/race/race-memory.c"
           with open(c_path, "r") as f:
               s = f.read()
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
-
           alloc_code = """
           if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
           if (!mainrom) mainrom = (unsigned char *)calloc(1, MAINROM_SIZE_MAX);
@@ -55,7 +53,7 @@ jobs:
           with open(c_path, "w") as f:
               f.write(s)
 
-          # 3. Patch neopopsound.c (dacBufferL: 512 KB)
+          # 2. Patch neopopsound.c (move 512KB DAC buffer to PSRAM)
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f:
               s = f.read()
@@ -65,7 +63,7 @@ jobs:
           with open(snd_path, "w") as f:
               f.write(s)
 
-          # 4. Patch graphics.h & graphics.c (totalpalette: 128 KB)
+          # 3. Patch graphics.h & graphics.c (move 128KB palette to PSRAM)
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f:
@@ -83,7 +81,25 @@ jobs:
           with open(gc_path, "w") as f:
               f.write(s)
 
-          print("Successfully patched RACE memory arrays to dynamic PSRAM pointers.")
+          # 4. Route sprintf/snprintf in RACE directly to vmupro_snprintf
+          tlcs_path = "main/race/tlcs900h.c"
+          with open(tlcs_path, "r") as f:
+              s = f.read()
+          s = '#include "vmupro_sdk.h"\n' + s
+          s = re.sub(r'sprintf\s*\(\s*tz\s*,', 'vmupro_snprintf(tz, 32,', s)
+          with open(tlcs_path, "w") as f:
+              f.write(s)
+
+          lr_path = "main/race/libretro/libretro.c"
+          with open(lr_path, "r") as f:
+              s = f.read()
+          s = '#include "vmupro_sdk.h"\n' + s
+          s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
+          s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
+          with open(lr_path, "w") as f:
+              f.write(s)
+
+          print("Successfully patched RACE for PSRAM allocation and VMUPro APIs.")
           PYEOF
 
       - name: Prepare 76x76 icon.bmp
