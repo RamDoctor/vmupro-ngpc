@@ -28,7 +28,6 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h & race-memory.c to pointer globals
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
@@ -43,7 +42,6 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c so it uses pre-loaded mainrom
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = s.replace(
@@ -63,14 +61,12 @@ jobs:
           )
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c (16KB DAC pointer)
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
           s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c (totalpalette pointer)
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
@@ -82,7 +78,6 @@ jobs:
           s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 5. Route sprintf/snprintf to vmupro_snprintf
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -91,20 +86,20 @@ jobs:
 
           lr_path = "main/race/libretro/libretro.c"
           with open(lr_path, "r") as f: s = f.read()
-          s = '#include "vmupro_sdk.h"\n' + s
+          s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\n' + s
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
+          s = s.replace("check_variables(true);", 'vmu_dbg_step("4a vars..."); check_variables(true);')
+          s = s.replace("if (!race_initialize_system(", 'vmu_dbg_step("4b init_sys..."); if (!race_initialize_system(')
+          s = s.replace("system_sound_chipreset(RETRO_SAMPLE_RATE);", 'vmu_dbg_step("4c sound..."); system_sound_chipreset(RETRO_SAMPLE_RATE);', 1)
           with open(lr_path, "w") as f: f.write(s)
 
-          # 6. Patch cz80_support.c
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
-          echo "=== LIBRETRO INIT/LOAD ==="
-          sed -n '180,350p' main/race/libretro/libretro.c || true
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
