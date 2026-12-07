@@ -20,10 +20,20 @@ extern unsigned char *mame4all_cz80_ram;
 extern uint16_t *dacBufferL;
 extern int *totalpalette;
 
+size_t g_mainrom_capacity = 0;
+
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
+static char g_last_error[64] = "";
+
+/* Prevent crash if RACE hits an error condition */
+void handle_error(const char *msg) {
+    if (msg) {
+        vmupro_snprintf(g_last_error, sizeof(g_last_error), "%.60s", msg);
+    }
+}
 
 /* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
@@ -324,6 +334,7 @@ static void free_race_buffers(void) {
     if (cpurom)       { race_free(cpurom);       cpurom = NULL; }
     if (dacBufferL)   { race_free(dacBufferL);   dacBufferL = NULL; }
     if (totalpalette) { race_free(totalpalette); totalpalette = NULL; }
+    g_mainrom_capacity = 0;
 }
 
 void app_main(void) {
@@ -343,56 +354,65 @@ void app_main(void) {
 
     vmupro_start_double_buffer_renderer();
 
-    size_t rom_sz = vmupro_get_file_size(rom_path);
-    if (rom_sz == (size_t)-1 || rom_sz == 0 || rom_sz > (4 * 1024 * 1024)) {
-        show_step("ROM size invalid!", VMUPRO_COLOR_RED);
-        vmupro_sleep_ms(1000);
+    size_t file_sz = vmupro_get_file_size(rom_path);
+    if (file_sz == (size_t)-1 || file_sz == 0 || file_sz > (4 * 1024 * 1024 + 512)) {
+        show_step("ROM size invalid (>4MB)!", VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(1500);
         vmupro_stop_double_buffer_renderer();
         return;
     }
 
     show_step("1/5 Alloc buffers...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(150);
 
-    size_t alloc_sz = (rom_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+    /* Allocate mainrom with enough capacity (at least 2MB, or 4MB if large) */
+    g_mainrom_capacity = (file_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
     mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
     cpurom       = (unsigned char *)race_calloc(1, 256 * 1024);
     dacBufferL   = (uint16_t *)race_calloc(8192, sizeof(uint16_t));
     totalpalette = (int *)race_calloc(32 * 32 * 32, sizeof(int));
-    mainrom      = (unsigned char *)race_malloc(alloc_sz);
+    mainrom      = (unsigned char *)race_malloc(g_mainrom_capacity);
 
     if (!mainram || !cpurom || !dacBufferL || !totalpalette || !mainrom) {
         show_step("OOM allocating buffers!", VMUPRO_COLOR_RED);
-        vmupro_sleep_ms(1000);
+        vmupro_sleep_ms(1500);
         free_race_buffers();
         vmupro_stop_double_buffer_renderer();
         return;
     }
     mame4all_cz80_rom = mainram + 0x3000;
     mame4all_cz80_ram = mainram + 0x3000;
-    memset(mainrom, 0xFF, alloc_sz);
+    memset(mainrom, 0xFF, g_mainrom_capacity);
 
     show_step("2/5 Reading ROM...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(150);
 
     FILE *fp = fopen(rom_path, "rb");
-    if (!fp || fread(mainrom, 1, rom_sz, fp) != rom_sz) {
+    if (!fp || fread(mainrom, 1, file_sz, fp) != file_sz) {
         if (fp) fclose(fp);
         show_step("ROM read failed!", VMUPRO_COLOR_RED);
-        vmupro_sleep_ms(1000);
+        vmupro_sleep_ms(1500);
         free_race_buffers();
         vmupro_stop_double_buffer_renderer();
         return;
     }
     fclose(fp);
 
+    /* Check for 512-byte copier header and strip it if present */
+    size_t actual_rom_sz = file_sz;
+    const unsigned char *rom_start = mainrom;
+    if (file_sz > 530 && memcmp(mainrom + 0x209, " BY SNK CORPORATION", 19) == 0) {
+        rom_start = mainrom + 512;
+        actual_rom_sz = file_sz - 512;
+    }
+
     show_step("3/5 retro_init...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(150);
 
     memset(&g_game_ext, 0, sizeof(g_game_ext));
     g_game_ext.full_path = rom_path;
-    g_game_ext.data = mainrom;
-    g_game_ext.size = rom_sz;
+    g_game_ext.data = rom_start;
+    g_game_ext.size = actual_rom_sz;
     g_game_ext.file_in_archive = false;
 
     retro_set_environment(env_cb);
@@ -404,14 +424,16 @@ void app_main(void) {
     retro_init();
 
     show_step("4/5 retro_load_game...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(150);
 
-    struct retro_game_info game = { .path = rom_path, .data = mainrom, .size = rom_sz, .meta = NULL };
+    struct retro_game_info game = { .path = rom_path, .data = rom_start, .size = actual_rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
 
     if (!ok) {
-        show_step("RACE: Load failed!", VMUPRO_COLOR_RED);
-        vmupro_sleep_ms(1000);
+        char err_msg[64];
+        vmupro_snprintf(err_msg, sizeof(err_msg), "Load failed: %.30s", g_last_error[0] ? g_last_error : "bad ROM header");
+        show_step(err_msg, VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(2500);
         retro_deinit();
         free_race_buffers();
         vmupro_stop_double_buffer_renderer();
@@ -419,7 +441,7 @@ void app_main(void) {
     }
 
     show_step("5/5 Starting frame 1...", VMUPRO_COLOR_VMUGREEN);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(150);
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 
