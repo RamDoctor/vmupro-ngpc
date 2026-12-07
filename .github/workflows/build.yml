@@ -28,6 +28,7 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
+          # 1. Patch race-memory.h & race-memory.c
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
@@ -40,33 +41,36 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
+          alloc_code = """
+          extern unsigned char *mame4all_cz80_rom;
+          extern unsigned char *mame4all_cz80_ram;
+          if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
+          if (!cpurom)  cpurom  = (unsigned char *)calloc(1, 256*1024);
+          mame4all_cz80_rom = mainram + 0x3000;
+          mame4all_cz80_ram = mainram + 0x3000;
+          """
+          s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
+          # 2. Patch main/race/main.c: dynamically clamp memset to actual mainrom capacity
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
-          s = s.replace(
-              "memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
-              "if (!mainrom) { size_t _asz = MAINROM_SIZE_MAX; mainrom = (unsigned char *)malloc(_asz); if (!mainrom) return 0; memset(mainrom, 0xFF, _asz); }",
-              1
-          )
-          s = s.replace(
-              "memcpy(mainrom, romData, size);",
-              "if (mainrom != romData) { memcpy(mainrom, romData, size); }",
-              1
-          )
-          s = s.replace(
-              "memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
-              "if (!mainrom) { mainrom = (unsigned char *)malloc(MAINROM_SIZE_MAX); if (!mainrom) return 0; } memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
-              1
-          )
+          s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\nextern size_t g_mainrom_capacity;\n' + s
+          # Replace all memset(mainrom, 0xFF, MAINROM_SIZE_MAX) with safe capacity memset
+          s = s.replace("memset(mainrom, 0xFF, MAINROM_SIZE_MAX);", "memset(mainrom, 0xFF, (g_mainrom_capacity > 0) ? g_mainrom_capacity : MAINROM_SIZE_MAX);")
+          s = s.replace("mainemuinit();\n   tlcs_init();", "mainemuinit();")
           with open(rmain, "w") as f: f.write(s)
 
+          # 3. Patch neopopsound.c (16KB DAC buffer)
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
           s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
+          alloc_snd = "\n   if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));\n"
+          s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
           with open(snd_path, "w") as f: f.write(s)
 
+          # 4. Patch graphics.h & graphics.c (128KB palette dynamically allocated)
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
@@ -76,8 +80,11 @@ jobs:
           gc_path = "main/race/graphics.c"
           with open(gc_path, "r") as f: s = f.read()
           s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
+          alloc_pal = "\n   if (!totalpalette) totalpalette = (int *)calloc(32*32*32, sizeof(int));\n"
+          s = s.replace("void graphics_init(void)\n{", "void graphics_init(void)\n{" + alloc_pal)
           with open(gc_path, "w") as f: f.write(s)
 
+          # 5. Route sprintf/snprintf to vmupro_snprintf
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -89,23 +96,18 @@ jobs:
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\n' + s
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
-          s = s.replace('var.key = "race_language";', 'vmu_dbg_step("4a1 lang"); var.key = "race_language";')
-          s = s.replace('var.key   = "race_dark_filter_level";', 'vmu_dbg_step("4a2 dark"); var.key   = "race_dark_filter_level";')
-          s = s.replace('graphicsSetDarkFilterLevel(dark_filter_level);', 'vmu_dbg_step("4a3 gfx"); graphicsSetDarkFilterLevel(dark_filter_level);')
-          s = s.replace('var.key   = "race_rtc_mode";', 'vmu_dbg_step("4a4 rtc"); var.key   = "race_rtc_mode";')
-          s = s.replace("check_variables(true);", 'vmu_dbg_step("4a vars..."); check_variables(true); vmu_dbg_step("4a5 fskip");')
-          s = s.replace("if (!race_initialize_system(", 'vmu_dbg_step("4b init_sys..."); if (!race_initialize_system(')
+          s = s.replace("mainemuinit();", 'vmu_dbg_step("4b1 emuinit"); mainemuinit(); vmu_dbg_step("4b2 handleIn");')
+          s = s.replace("if (!handleInputFile(", 'if (!handleInputFile(')
           s = s.replace("system_sound_chipreset(RETRO_SAMPLE_RATE);", 'vmu_dbg_step("4c sound..."); system_sound_chipreset(RETRO_SAMPLE_RATE);', 1)
           with open(lr_path, "w") as f: f.write(s)
 
+          # 6. Patch cz80_support.c
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
-          echo "=== PATCHED retro_load_game ==="
-          sed -n '605,650p' main/race/libretro/libretro.c || true
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
