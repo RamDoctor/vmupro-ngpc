@@ -22,13 +22,13 @@ jobs:
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
 
-      - name: Patch RACE for safe PSRAM allocation
+      - name: Patch RACE pointers and APIs
         shell: bash
         run: |
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h & race-memory.c
+          # 1. Patch race-memory.h & race-memory.c to pointer globals
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
@@ -41,18 +41,9 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
-          alloc_code = """
-          extern unsigned char *mame4all_cz80_rom;
-          extern unsigned char *mame4all_cz80_ram;
-          if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
-          if (!cpurom)  cpurom  = (unsigned char *)calloc(1, 256*1024);
-          mame4all_cz80_rom = mainram + 0x3000;
-          mame4all_cz80_ram = mainram + 0x3000;
-          """
-          s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c line-by-line so it never overwrites pre-loaded mainrom
+          # 2. Patch main/race/main.c so it uses pre-loaded mainrom
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = s.replace(
@@ -72,16 +63,14 @@ jobs:
           )
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c
+          # 3. Patch neopopsound.c (16KB DAC pointer)
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
           s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
-          alloc_snd = "\n   if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));\n"
-          s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c
+          # 4. Patch graphics.h & graphics.c (totalpalette pointer)
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
@@ -91,8 +80,6 @@ jobs:
           gc_path = "main/race/graphics.c"
           with open(gc_path, "r") as f: s = f.read()
           s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
-          alloc_pal = "\n   if (!totalpalette) totalpalette = (int *)calloc(32*32*32, sizeof(int));\n"
-          s = s.replace("void graphics_init(void)\n{", "void graphics_init(void)\n{" + alloc_pal)
           with open(gc_path, "w") as f: f.write(s)
 
           # 5. Route sprintf/snprintf to vmupro_snprintf
@@ -116,8 +103,8 @@ jobs:
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
-          echo "=== PATCHED race/main.c ==="
-          sed -n '245,290p' main/race/main.c
+          echo "=== LIBRETRO INIT/LOAD ==="
+          sed -n '180,350p' main/race/libretro/libretro.c || true
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
