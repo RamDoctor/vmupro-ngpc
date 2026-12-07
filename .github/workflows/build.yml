@@ -52,22 +52,27 @@ jobs:
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch init_rom in main.c to safely size and copy mainrom
+          # 2. Patch main/race/main.c line-by-line so it never overwrites pre-loaded mainrom
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
-          safe_init = """
-          size_t alloc_sz = (size > (2*1024*1024)) ? (4*1024*1024) : (2*1024*1024);
-          if (mainrom) free(mainrom);
-          mainrom = (unsigned char *)malloc(alloc_sz);
-          if (!mainrom) return 0;
-          memset(mainrom, 0xFF, alloc_sz);
-          memcpy(mainrom, romData, size);
-          """
-          s = re.sub(r'memset\s*\(\s*mainrom\s*,\s*0xFF\s*,\s*MAINROM_SIZE_MAX\s*\);\s*memcpy\s*\(\s*mainrom\s*,\s*romData\s*,\s*size\s*\);', safe_init, s)
-          s = re.sub(r'memset\s*\(\s*mainrom\s*,\s*0xFF\s*,\s*MAINROM_SIZE_MAX\s*\);\s*if\s*\(\s*mainrom\s*!=\s*romData\s*\)\s*\{\s*memcpy\s*\(\s*mainrom\s*,\s*romData\s*,\s*size\s*\);\s*\}', safe_init, s)
+          s = s.replace(
+              "memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
+              "if (!mainrom) { size_t _asz = MAINROM_SIZE_MAX; mainrom = (unsigned char *)malloc(_asz); if (!mainrom) return 0; memset(mainrom, 0xFF, _asz); }",
+              1
+          )
+          s = s.replace(
+              "memcpy(mainrom, romData, size);",
+              "if (mainrom != romData) { memcpy(mainrom, romData, size); }",
+              1
+          )
+          s = s.replace(
+              "memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
+              "if (!mainrom) { mainrom = (unsigned char *)malloc(MAINROM_SIZE_MAX); if (!mainrom) return 0; } memset(mainrom, 0xFF, MAINROM_SIZE_MAX);",
+              1
+          )
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c (shrink DAC buffer to 16KB)
+          # 3. Patch neopopsound.c
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -76,7 +81,7 @@ jobs:
           s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c (128KB palette allocated dynamically)
+          # 4. Patch graphics.h & graphics.c
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
@@ -111,6 +116,8 @@ jobs:
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
+          echo "=== PATCHED race/main.c ==="
+          sed -n '245,290p' main/race/main.c
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
@@ -163,8 +170,6 @@ jobs:
           rm -f sdkconfig dependencies.lock
           idf.py set-target esp32s3
           idf.py build
-          echo "=== APP.ELF UND SYMBOLS ==="
-          find build -maxdepth 1 -name "*.app.elf" -exec xtensa-esp32s3-elf-readelf -Ws {} + | grep "UND" || true
           "$PACKER" --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
           cp vmupro_ngpc.vmupack "$ROOT/out/ngpc.vmupack"
 
