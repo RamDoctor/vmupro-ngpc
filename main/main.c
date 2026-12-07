@@ -23,6 +23,7 @@ extern int *totalpalette;
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
+static struct retro_game_info_ext g_game_ext;
 
 /* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
@@ -220,6 +221,9 @@ static bool env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
             if (data) *(bool *)data = true;
             return true;
+        case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
+            if (data) *(const struct retro_game_info_ext **)data = &g_game_ext;
+            return true;
         case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
             if (data) *(const char **)data = ROM_DIR;
@@ -309,6 +313,11 @@ static void show_step(const char *msg, vmupro_color_t col) {
     vmupro_push_double_buffer_frame();
 }
 
+void vmu_dbg_step(const char *msg) {
+    show_step(msg, VMUPRO_COLOR_WHITE);
+    vmupro_sleep_ms(200);
+}
+
 static void free_race_buffers(void) {
     if (mainrom)      { race_free(mainrom);      mainrom = NULL; }
     if (mainram)      { race_free(mainram);      mainram = NULL; }
@@ -343,7 +352,7 @@ void app_main(void) {
     }
 
     show_step("1/5 Alloc buffers...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(300);
+    vmupro_sleep_ms(200);
 
     size_t alloc_sz = (rom_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
     mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
@@ -364,7 +373,7 @@ void app_main(void) {
     memset(mainrom, 0xFF, alloc_sz);
 
     show_step("2/5 Reading ROM...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(300);
+    vmupro_sleep_ms(200);
 
     FILE *fp = fopen(rom_path, "rb");
     if (!fp || fread(mainrom, 1, rom_sz, fp) != rom_sz) {
@@ -378,7 +387,13 @@ void app_main(void) {
     fclose(fp);
 
     show_step("3/5 retro_init...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(300);
+    vmupro_sleep_ms(200);
+
+    memset(&g_game_ext, 0, sizeof(g_game_ext));
+    g_game_ext.full_path = rom_path;
+    g_game_ext.data = mainrom;
+    g_game_ext.size = rom_sz;
+    g_game_ext.file_in_archive = false;
 
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
@@ -389,7 +404,7 @@ void app_main(void) {
     retro_init();
 
     show_step("4/5 retro_load_game...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(300);
+    vmupro_sleep_ms(200);
 
     struct retro_game_info game = { .path = rom_path, .data = mainrom, .size = rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
@@ -404,7 +419,7 @@ void app_main(void) {
     }
 
     show_step("5/5 Starting frame 1...", VMUPRO_COLOR_VMUGREEN);
-    vmupro_sleep_ms(300);
+    vmupro_sleep_ms(200);
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 
