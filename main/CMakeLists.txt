@@ -40,6 +40,6 @@ endif()
 target_compile_options(${COMPONENT_LIB} PRIVATE
     -nostartfiles -nostdlib -fno-builtin
     -DNDEBUG -O3
-    -DCZ80 -D__LIBRETRO__ -D_MAX_PATH=2048 -DHOST_FPS=60
+    -DCZ80 -D__LIBRETRO__ -D_MAX_PATH=260 -DHOST_FPS=60
     -Wno-error -w
 )
