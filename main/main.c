@@ -26,14 +26,6 @@ static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
-static char g_last_error[64] = "";
-
-/* Prevent crash if RACE hits an error condition */
-void handle_error(const char *msg) {
-    if (msg) {
-        vmupro_snprintf(g_last_error, sizeof(g_last_error), "%.60s", msg);
-    }
-}
 
 /* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
@@ -365,7 +357,7 @@ void app_main(void) {
     show_step("1/5 Alloc buffers...", VMUPRO_COLOR_WHITE);
     vmupro_sleep_ms(150);
 
-    /* Allocate mainrom with enough capacity (at least 2MB, or 4MB if large) */
+    /* Allocate mainrom with safe capacity (2MB for <=2MB games, 4MB for larger) */
     g_mainrom_capacity = (file_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
     mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
     cpurom       = (unsigned char *)race_calloc(1, 256 * 1024);
@@ -430,9 +422,7 @@ void app_main(void) {
     bool ok = retro_load_game(&game);
 
     if (!ok) {
-        char err_msg[64];
-        vmupro_snprintf(err_msg, sizeof(err_msg), "Load failed: %.30s", g_last_error[0] ? g_last_error : "bad ROM header");
-        show_step(err_msg, VMUPRO_COLOR_RED);
+        show_step("Load failed: check ROM header", VMUPRO_COLOR_RED);
         vmupro_sleep_ms(2500);
         retro_deinit();
         free_race_buffers();
