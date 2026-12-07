@@ -12,11 +12,13 @@
 
 #define ROM_DIR "/sdcard/roms/ngpc"
 
+extern unsigned char *mainrom;
+
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
 
-/* --- Allocator wrappers for RACE (avoids firmware calloc/realloc symbols) --- */
+/* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
     if (sz == 0) sz = 1;
     uint8_t *raw = (uint8_t *)malloc(sz + 16);
@@ -48,7 +50,7 @@ void *race_realloc(void *ptr, size_t new_sz) {
     return np;
 }
 
-/* --- Standard C library implementations required by RACE core --- */
+/* Standard C library implementations required by RACE core */
 long strtol(const char *s, char **endptr, int base) {
     const char *p = s;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -136,7 +138,7 @@ struct tm *localtime(const time_t *timep) {
     return &t;
 }
 
-/* --- Filestream implementation for Libretro VFS --- */
+/* Filestream implementation for Libretro VFS */
 void filestream_vfs_init(const struct retro_vfs_interface_info *vfs_info) {
     (void)vfs_info;
 }
@@ -202,7 +204,7 @@ int filestream_eof(RFILE *stream) {
     return (ftell(stream->fp) >= filestream_get_size(stream)) ? 1 : 0;
 }
 
-/* --- Libretro Callbacks --- */
+/* Libretro Callbacks */
 static bool env_cb(unsigned cmd, void *data) {
     switch (cmd) {
         case RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: {
@@ -297,7 +299,7 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
 void app_main(void) {
     if (!vmupro_folder_exists(ROM_DIR)) vmupro_create_folder(ROM_DIR);
 
-    /* Run emubrowser BEFORE starting double-buffer renderer */
+    /* 1. File selector runs before graphics init */
     vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
     settings.title = "Select NGPC ROM";
     settings.rootPath = ROM_DIR;
@@ -309,29 +311,54 @@ void app_main(void) {
     char rom_path[256] = {0};
     vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
 
-    vmupro_start_double_buffer_renderer();
-
     if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) {
-        if (b_err != VMUPRO_EMUBROWSER_OK) {
-            char msg[48];
-            vmupro_snprintf(msg, sizeof(msg), "No ROMs / err=%d", (int)b_err);
-            vmupro_display_clear(VMUPRO_COLOR_BLACK);
-            vmupro_set_font(VMUPRO_FONT_SMALL);
-            vmupro_draw_text(msg, 12, 95, VMUPRO_COLOR_YELLOW, VMUPRO_COLOR_BLACK);
-            vmupro_draw_text("Put .ngc in /roms/ngpc", 12, 115, VMUPRO_COLOR_GREY, VMUPRO_COLOR_BLACK);
-            vmupro_push_double_buffer_frame();
-            vmupro_sleep_ms(1000);
-            vmupro_sleep_ms(1000);
-        }
+        return;
+    }
+
+    /* 2. Load ROM directly into PSRAM (single buffer allocation) */
+    size_t rom_sz = vmupro_get_file_size(rom_path);
+    if (rom_sz == (size_t)-1 || rom_sz == 0 || rom_sz > (4 * 1024 * 1024)) {
+        vmupro_start_double_buffer_renderer();
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("ROM size invalid (>4MB)!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(1500);
         vmupro_stop_double_buffer_renderer();
         return;
     }
 
-    vmupro_display_clear(VMUPRO_COLOR_BLACK);
-    vmupro_set_font(VMUPRO_FONT_SMALL);
-    vmupro_draw_text("Loading NGPC ROM...", 16, 110, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-    vmupro_push_double_buffer_frame();
+    uint8_t *rom_buf = (uint8_t *)malloc(rom_sz);
+    if (!rom_buf) {
+        vmupro_start_double_buffer_renderer();
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("Out of memory for ROM!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(1500);
+        vmupro_stop_double_buffer_renderer();
+        return;
+    }
 
+    FILE *fp = fopen(rom_path, "rb");
+    if (!fp || fread(rom_buf, 1, rom_sz, fp) != rom_sz) {
+        if (fp) fclose(fp);
+        free(rom_buf);
+        vmupro_start_double_buffer_renderer();
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("ROM read failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(1500);
+        vmupro_stop_double_buffer_renderer();
+        return;
+    }
+    fclose(fp);
+
+    /* Point mainrom directly to the loaded buffer to prevent duplicate allocation */
+    mainrom = rom_buf;
+
+    /* 3. Initialize emulator core */
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
     retro_set_audio_sample(audio_sample_cb);
@@ -340,26 +367,29 @@ void app_main(void) {
     retro_set_input_state(input_state_cb);
     retro_init();
 
-    /* Pass path with data=NULL so RACE loads directly into mainrom without duplicate RAM */
-    struct retro_game_info game = { .path = rom_path, .data = NULL, .size = 0, .meta = NULL };
+    struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
 
     if (!ok) {
+        vmupro_start_double_buffer_renderer();
         vmupro_display_clear(VMUPRO_COLOR_BLACK);
         vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("Unsupported ROM!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("RACE: Load game failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
         vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1000);
+        vmupro_sleep_ms(1500);
         retro_deinit();
         vmupro_stop_double_buffer_renderer();
         return;
     }
 
+    /* 4. Display setup and execution loop */
+    vmupro_start_double_buffer_renderer();
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 
     while (g_running) {
         retro_run();
+
         if (vmupro_btn_held(Btn_Bottom) && vmupro_btn_pressed(Btn_B)) {
             g_running = false;
         } else if (vmupro_btn_pressed(Btn_Bottom)) {
