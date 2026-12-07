@@ -12,7 +12,13 @@
 
 #define ROM_DIR "/sdcard/roms/ngpc"
 
+extern unsigned char *mainram;
 extern unsigned char *mainrom;
+extern unsigned char *cpurom;
+extern unsigned char *mame4all_cz80_rom;
+extern unsigned char *mame4all_cz80_ram;
+extern uint16_t *dacBufferL;
+extern int *totalpalette;
 
 static bool g_running = true;
 static bool g_scale_1_5x = true;
@@ -296,14 +302,19 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
     return (g_input_bits & (1 << id)) ? 1 : 0;
 }
 
-static void show_err(const char *msg) {
-    vmupro_start_double_buffer_renderer();
+static void show_step(const char *msg, vmupro_color_t col) {
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_set_font(VMUPRO_FONT_SMALL);
-    vmupro_draw_text(msg, 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+    vmupro_draw_text(msg, 10, 110, col, VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
-    vmupro_sleep_ms(1500);
-    vmupro_stop_double_buffer_renderer();
+}
+
+static void free_race_buffers(void) {
+    if (mainrom)      { race_free(mainrom);      mainrom = NULL; }
+    if (mainram)      { race_free(mainram);      mainram = NULL; }
+    if (cpurom)       { race_free(cpurom);       cpurom = NULL; }
+    if (dacBufferL)   { race_free(dacBufferL);   dacBufferL = NULL; }
+    if (totalpalette) { race_free(totalpalette); totalpalette = NULL; }
 }
 
 void app_main(void) {
@@ -321,31 +332,53 @@ void app_main(void) {
     vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
     if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) return;
 
+    vmupro_start_double_buffer_renderer();
+
     size_t rom_sz = vmupro_get_file_size(rom_path);
     if (rom_sz == (size_t)-1 || rom_sz == 0 || rom_sz > (4 * 1024 * 1024)) {
-        show_err("ROM size invalid (>4MB)!");
+        show_step("ROM size invalid!", VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(1000);
+        vmupro_stop_double_buffer_renderer();
         return;
     }
 
-    /* Single buffer allocation (at least 2MB) shared directly with mainrom */
+    show_step("1/5 Alloc buffers...", VMUPRO_COLOR_WHITE);
+    vmupro_sleep_ms(300);
+
     size_t alloc_sz = (rom_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
-    uint8_t *rom_buf = (uint8_t *)race_malloc(alloc_sz);
-    if (!rom_buf) {
-        show_err("Out of memory for ROM!");
+    mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
+    cpurom       = (unsigned char *)race_calloc(1, 256 * 1024);
+    dacBufferL   = (uint16_t *)race_calloc(8192, sizeof(uint16_t));
+    totalpalette = (int *)race_calloc(32 * 32 * 32, sizeof(int));
+    mainrom      = (unsigned char *)race_malloc(alloc_sz);
+
+    if (!mainram || !cpurom || !dacBufferL || !totalpalette || !mainrom) {
+        show_step("OOM allocating buffers!", VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(1000);
+        free_race_buffers();
+        vmupro_stop_double_buffer_renderer();
         return;
     }
-    memset(rom_buf, 0xFF, alloc_sz);
+    mame4all_cz80_rom = mainram + 0x3000;
+    mame4all_cz80_ram = mainram + 0x3000;
+    memset(mainrom, 0xFF, alloc_sz);
+
+    show_step("2/5 Reading ROM...", VMUPRO_COLOR_WHITE);
+    vmupro_sleep_ms(300);
 
     FILE *fp = fopen(rom_path, "rb");
-    if (!fp || fread(rom_buf, 1, rom_sz, fp) != rom_sz) {
+    if (!fp || fread(mainrom, 1, rom_sz, fp) != rom_sz) {
         if (fp) fclose(fp);
-        race_free(rom_buf);
-        show_err("ROM read failed!");
+        show_step("ROM read failed!", VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(1000);
+        free_race_buffers();
+        vmupro_stop_double_buffer_renderer();
         return;
     }
     fclose(fp);
 
-    mainrom = rom_buf;
+    show_step("3/5 retro_init...", VMUPRO_COLOR_WHITE);
+    vmupro_sleep_ms(300);
 
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
@@ -355,17 +388,23 @@ void app_main(void) {
     retro_set_input_state(input_state_cb);
     retro_init();
 
-    struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
+    show_step("4/5 retro_load_game...", VMUPRO_COLOR_WHITE);
+    vmupro_sleep_ms(300);
+
+    struct retro_game_info game = { .path = rom_path, .data = mainrom, .size = rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
 
     if (!ok) {
+        show_step("RACE: Load failed!", VMUPRO_COLOR_RED);
+        vmupro_sleep_ms(1000);
         retro_deinit();
-        if (mainrom) { race_free(mainrom); mainrom = NULL; }
-        show_err("RACE: Load game failed!");
+        free_race_buffers();
+        vmupro_stop_double_buffer_renderer();
         return;
     }
 
-    vmupro_start_double_buffer_renderer();
+    show_step("5/5 Starting frame 1...", VMUPRO_COLOR_VMUGREEN);
+    vmupro_sleep_ms(300);
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
 
@@ -383,7 +422,7 @@ void app_main(void) {
 
     retro_unload_game();
     retro_deinit();
-    if (mainrom) { race_free(mainrom); mainrom = NULL; }
+    free_race_buffers();
     vmupro_stop_double_buffer_renderer();
 }
 /* END OF MAIN.C */
