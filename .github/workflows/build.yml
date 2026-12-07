@@ -89,7 +89,11 @@ jobs:
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\n' + s
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
-          s = s.replace("check_variables(true);", 'vmu_dbg_step("4a vars..."); check_variables(true);')
+          s = s.replace('var.key = "race_language";', 'vmu_dbg_step("4a1 lang"); var.key = "race_language";')
+          s = s.replace('var.key   = "race_dark_filter_level";', 'vmu_dbg_step("4a2 dark"); var.key   = "race_dark_filter_level";')
+          s = s.replace('graphicsSetDarkFilterLevel(dark_filter_level);', 'vmu_dbg_step("4a3 gfx"); graphicsSetDarkFilterLevel(dark_filter_level);')
+          s = s.replace('var.key   = "race_rtc_mode";', 'vmu_dbg_step("4a4 rtc"); var.key   = "race_rtc_mode";')
+          s = s.replace("check_variables(true);", 'vmu_dbg_step("4a vars..."); check_variables(true); vmu_dbg_step("4a5 fskip");')
           s = s.replace("if (!race_initialize_system(", 'vmu_dbg_step("4b init_sys..."); if (!race_initialize_system(')
           s = s.replace("system_sound_chipreset(RETRO_SAMPLE_RATE);", 'vmu_dbg_step("4c sound..."); system_sound_chipreset(RETRO_SAMPLE_RATE);', 1)
           with open(lr_path, "w") as f: f.write(s)
@@ -100,6 +104,8 @@ jobs:
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
+          echo "=== PATCHED retro_load_game ==="
+          sed -n '605,650p' main/race/libretro/libretro.c || true
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
