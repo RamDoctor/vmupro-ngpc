@@ -12,6 +12,8 @@
 
 #define ROM_DIR "/sdcard/roms/ngpc"
 
+extern unsigned char *mainrom;
+
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
@@ -96,7 +98,7 @@ char *strcat(char *dest, const char *src) {
 
 int strncmp(const char *s1, const char *s2, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)b[i];
+        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)s2[i];
         if (!s1[i]) return 0;
     }
     return 0;
@@ -294,10 +296,19 @@ static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, un
     return (g_input_bits & (1 << id)) ? 1 : 0;
 }
 
+static void show_err(const char *msg) {
+    vmupro_start_double_buffer_renderer();
+    vmupro_display_clear(VMUPRO_COLOR_BLACK);
+    vmupro_set_font(VMUPRO_FONT_SMALL);
+    vmupro_draw_text(msg, 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
+    vmupro_push_double_buffer_frame();
+    vmupro_sleep_ms(1500);
+    vmupro_stop_double_buffer_renderer();
+}
+
 void app_main(void) {
     if (!vmupro_folder_exists(ROM_DIR)) vmupro_create_folder(ROM_DIR);
 
-    /* 1. File selector runs before graphics init */
     vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
     settings.title = "Select NGPC ROM";
     settings.rootPath = ROM_DIR;
@@ -308,52 +319,34 @@ void app_main(void) {
 
     char rom_path[256] = {0};
     vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
+    if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) return;
 
-    if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) {
-        return;
-    }
-
-    /* 2. Load ROM file temporarily */
     size_t rom_sz = vmupro_get_file_size(rom_path);
     if (rom_sz == (size_t)-1 || rom_sz == 0 || rom_sz > (4 * 1024 * 1024)) {
-        vmupro_start_double_buffer_renderer();
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("ROM size invalid (>4MB)!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1500);
-        vmupro_stop_double_buffer_renderer();
+        show_err("ROM size invalid (>4MB)!");
         return;
     }
 
-    uint8_t *rom_buf = (uint8_t *)malloc(rom_sz);
+    /* Single buffer allocation (at least 2MB) shared directly with mainrom */
+    size_t alloc_sz = (rom_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
+    uint8_t *rom_buf = (uint8_t *)race_malloc(alloc_sz);
     if (!rom_buf) {
-        vmupro_start_double_buffer_renderer();
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("Out of memory for ROM!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1500);
-        vmupro_stop_double_buffer_renderer();
+        show_err("Out of memory for ROM!");
         return;
     }
+    memset(rom_buf, 0xFF, alloc_sz);
 
     FILE *fp = fopen(rom_path, "rb");
     if (!fp || fread(rom_buf, 1, rom_sz, fp) != rom_sz) {
         if (fp) fclose(fp);
-        free(rom_buf);
-        vmupro_start_double_buffer_renderer();
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("ROM read failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1500);
-        vmupro_stop_double_buffer_renderer();
+        race_free(rom_buf);
+        show_err("ROM read failed!");
         return;
     }
     fclose(fp);
 
-    /* 3. Initialize emulator and pass ROM */
+    mainrom = rom_buf;
+
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
     retro_set_audio_sample(audio_sample_cb);
@@ -365,22 +358,13 @@ void app_main(void) {
     struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
 
-    /* Free the temporary buffer immediately; RACE now holds its own properly allocated mainrom */
-    free(rom_buf);
-
     if (!ok) {
-        vmupro_start_double_buffer_renderer();
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("RACE: Load game failed!", 10, 110, VMUPRO_COLOR_RED, VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-        vmupro_sleep_ms(1500);
         retro_deinit();
-        vmupro_stop_double_buffer_renderer();
+        if (mainrom) { race_free(mainrom); mainrom = NULL; }
+        show_err("RACE: Load game failed!");
         return;
     }
 
-    /* 4. Display setup and execution loop */
     vmupro_start_double_buffer_renderer();
     vmupro_display_clear(VMUPRO_COLOR_BLACK);
     vmupro_push_double_buffer_frame();
@@ -399,6 +383,7 @@ void app_main(void) {
 
     retro_unload_game();
     retro_deinit();
+    if (mainrom) { race_free(mainrom); mainrom = NULL; }
     vmupro_stop_double_buffer_renderer();
 }
 /* END OF MAIN.C */
