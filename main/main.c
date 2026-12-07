@@ -12,8 +12,6 @@
 
 #define ROM_DIR "/sdcard/roms/ngpc"
 
-extern unsigned char *mainrom;
-
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static uint16_t g_input_bits = 0;
@@ -50,7 +48,7 @@ void *race_realloc(void *ptr, size_t new_sz) {
     return np;
 }
 
-/* Standard C library implementations required by RACE core */
+/* Standard C library implementations */
 long strtol(const char *s, char **endptr, int base) {
     const char *p = s;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
@@ -98,7 +96,7 @@ char *strcat(char *dest, const char *src) {
 
 int strncmp(const char *s1, const char *s2, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)s2[i];
+        if (s1[i] != s2[i]) return (unsigned char)s1[i] - (unsigned char)b[i];
         if (!s1[i]) return 0;
     }
     return 0;
@@ -315,7 +313,7 @@ void app_main(void) {
         return;
     }
 
-    /* 2. Load ROM directly into PSRAM (single buffer allocation) */
+    /* 2. Load ROM file temporarily */
     size_t rom_sz = vmupro_get_file_size(rom_path);
     if (rom_sz == (size_t)-1 || rom_sz == 0 || rom_sz > (4 * 1024 * 1024)) {
         vmupro_start_double_buffer_renderer();
@@ -355,10 +353,7 @@ void app_main(void) {
     }
     fclose(fp);
 
-    /* Point mainrom directly to the loaded buffer to prevent duplicate allocation */
-    mainrom = rom_buf;
-
-    /* 3. Initialize emulator core */
+    /* 3. Initialize emulator and pass ROM */
     retro_set_environment(env_cb);
     retro_set_video_refresh(video_cb);
     retro_set_audio_sample(audio_sample_cb);
@@ -369,6 +364,9 @@ void app_main(void) {
 
     struct retro_game_info game = { .path = rom_path, .data = rom_buf, .size = rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
+
+    /* Free the temporary buffer immediately; RACE now holds its own properly allocated mainrom */
+    free(rom_buf);
 
     if (!ok) {
         vmupro_start_double_buffer_renderer();
