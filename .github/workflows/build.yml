@@ -21,6 +21,10 @@ jobs:
           rm -rf vmupro-sdk main/race main/libgcc_objs
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
+          echo "=== CZ80_SUPPORT.C ==="
+          cat main/race/cz80_support.c
+          echo "=== RACE-MEMORY.C (1-100) ==="
+          sed -n '1,100p' main/race/race-memory.c
 
       - name: Patch RACE pointers and APIs
         shell: bash
@@ -52,16 +56,21 @@ jobs:
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c: dynamically clamp memset to actual mainrom capacity
+          # 2. Patch main/race/main.c: add 4b1a..4b1g step markers
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\nextern size_t g_mainrom_capacity;\n' + s
-          # Replace all memset(mainrom, 0xFF, MAINROM_SIZE_MAX) with safe capacity memset
           s = s.replace("memset(mainrom, 0xFF, MAINROM_SIZE_MAX);", "memset(mainrom, 0xFF, (g_mainrom_capacity > 0) ? g_mainrom_capacity : MAINROM_SIZE_MAX);")
-          s = s.replace("mainemuinit();\n   tlcs_init();", "mainemuinit();")
+          s = s.replace("void mainemuinit(void)\n{", 'void mainemuinit(void)\n{\n   vmu_dbg_step("4b1a VDP");')
+          s = s.replace("mem_init();", 'vmu_dbg_step("4b1b mem"); mem_init();')
+          s = s.replace("graphics_init();", 'vmu_dbg_step("4b1c gfx"); graphics_init();')
+          s = s.replace("tlcs_init();", 'vmu_dbg_step("4b1d tlcs"); tlcs_init();')
+          s = s.replace("rtc_reset();", 'vmu_dbg_step("4b1e rtc"); rtc_reset();')
+          s = s.replace("Z80_Init();", 'vmu_dbg_step("4b1f z80"); Z80_Init();')
+          s = s.replace("ngpSoundOff();", 'vmu_dbg_step("4b1g snd"); ngpSoundOff(); vmu_dbg_step("4b1h ok");')
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c (16KB DAC buffer)
+          # 3. Patch neopopsound.c
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -70,7 +79,7 @@ jobs:
           s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c (128KB palette dynamically allocated)
+          # 4. Patch graphics.h & graphics.c
           gh_path = "main/race/graphics.h"
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
@@ -97,7 +106,6 @@ jobs:
           s = s.replace("sprintf(retro_save_directory,", "vmupro_snprintf(retro_save_directory, sizeof(retro_save_directory),")
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
           s = s.replace("mainemuinit();", 'vmu_dbg_step("4b1 emuinit"); mainemuinit(); vmu_dbg_step("4b2 handleIn");')
-          s = s.replace("if (!handleInputFile(", 'if (!handleInputFile(')
           s = s.replace("system_sound_chipreset(RETRO_SAMPLE_RATE);", 'vmu_dbg_step("4c sound..."); system_sound_chipreset(RETRO_SAMPLE_RATE);', 1)
           with open(lr_path, "w") as f: f.write(s)
 
