@@ -21,10 +21,6 @@ jobs:
           rm -rf vmupro-sdk main/race main/libgcc_objs
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-          echo "=== CZ80_SUPPORT.C ==="
-          cat main/race/cz80_support.c
-          echo "=== RACE-MEMORY.C (1-100) ==="
-          sed -n '1,100p' main/race/race-memory.c
 
       - name: Patch RACE pointers and APIs
         shell: bash
@@ -38,6 +34,7 @@ jobs:
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
           s = s.replace("extern unsigned char mainrom[];", "extern unsigned char *mainrom;")
           s = s.replace("extern unsigned char cpurom[];", "extern unsigned char *cpurom;")
+          s = s.replace("extern unsigned char ldcRegs[64];", "extern unsigned char ldcRegs[128];")
           with open(h_path, "w") as f: f.write(s)
 
           c_path = "main/race/race-memory.c"
@@ -45,6 +42,12 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
+          s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*ldcRegs\[64\];', 'unsigned char __attribute__ ((__aligned__(4))) ldcRegs[128];', s)
+
+          # Fix memset in mem_init so it clears the buffer, NOT the pointer variable!
+          s = re.sub(r'memset\s*\(\s*&?mainram\s*,\s*0\s*,\s*sizeof\s*\(\s*mainram\s*\)\s*\);', 'memset(mainram, 0, (64+32+128)*1024);', s)
+          s = re.sub(r'memset\s*\(\s*&?cpurom\s*,\s*0\s*,\s*sizeof\s*\(\s*cpurom\s*\)\s*\);', 'memset(cpurom, 0, 256*1024);', s)
+
           alloc_code = """
           extern unsigned char *mame4all_cz80_rom;
           extern unsigned char *mame4all_cz80_ram;
@@ -56,7 +59,7 @@ jobs:
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c: add 4b1a..4b1g step markers
+          # 2. Patch main/race/main.c
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\nextern size_t g_mainrom_capacity;\n' + s
@@ -84,6 +87,7 @@ jobs:
           if re.search(r'totalpalette', open(gh_path).read()):
               with open(gh_path, "r") as f: s = f.read()
               s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
+              s = s.replace("extern unsigned char ldcRegs[64];", "extern unsigned char ldcRegs[128];")
               with open(gh_path, "w") as f: f.write(s)
 
           gc_path = "main/race/graphics.c"
