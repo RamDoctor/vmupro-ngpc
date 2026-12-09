@@ -21,8 +21,6 @@ jobs:
           rm -rf vmupro-sdk main/race main/libgcc_objs
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
-          echo "=== FLASH.C SETFLASHSIZE ==="
-          grep -n -A 35 "void setFlashSize" main/race/flash.c || true
 
       - name: Patch RACE pointers and APIs
         shell: bash
@@ -43,6 +41,7 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
+
           s = re.sub(r'memset\s*\(\s*&?mainram\s*,\s*0\s*,\s*sizeof\s*\(\s*mainram\s*\)\s*\);', 'memset(mainram, 0, (64+32+128)*1024);', s)
           s = re.sub(r'memset\s*\(\s*&?cpurom\s*,\s*0\s*,\s*sizeof\s*\(\s*cpurom\s*\)\s*\);', 'memset(cpurom, 0, 256*1024);', s)
 
@@ -57,11 +56,30 @@ jobs:
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c: add 4b2a..4b2f step markers
+          # 2. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\nextern size_t g_mainrom_capacity;\n' + s
-          s = s.replace("memset(mainrom, 0xFF, MAINROM_SIZE_MAX);", "memset(mainrom, 0xFF, (g_mainrom_capacity > 0) ? g_mainrom_capacity : MAINROM_SIZE_MAX);")
+
+          # Safe copy in handleInputFile
+          safe_in = """
+          if (mainrom != romData) {
+              memset(mainrom, 0xFF, (g_mainrom_capacity > 0) ? g_mainrom_capacity : MAINROM_SIZE_MAX);
+              memcpy(mainrom, romData, size);
+          }
+          """
+          s = re.sub(r'memset\s*\(\s*mainrom\s*,\s*0xFF\s*,\s*MAINROM_SIZE_MAX\s*\);\s*m_emuInfo\.romSize\s*=\s*size;\s*memcpy\s*\(\s*mainrom\s*,\s*romData\s*,\s*size\s*\);',
+                     'm_emuInfo.romSize = size;' + safe_in, s)
+
+          # Also accept ROM if color flag at 0x23 is valid (for homebrew/translations)
+          fallback_snk = """
+          if (!rom_found && (mainrom[0x23] == 0x10 || mainrom[0x23] == 0x00)) {
+              rom_found = 1;
+          }
+          if (rom_found)
+          """
+          s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
+
           s = s.replace("void mainemuinit(void)\n{", 'void mainemuinit(void)\n{\n   vmu_dbg_step("4b1a VDP");')
           s = s.replace("mem_init();", 'vmu_dbg_step("4b1b mem"); mem_init();')
           s = s.replace("graphics_init();", 'vmu_dbg_step("4b1c gfx"); graphics_init();')
@@ -69,15 +87,6 @@ jobs:
           s = s.replace("rtc_reset();", 'vmu_dbg_step("4b1e rtc"); rtc_reset();')
           s = s.replace("Z80_Init();", 'vmu_dbg_step("4b1f z80"); Z80_Init();')
           s = s.replace("ngpSoundOff();", 'vmu_dbg_step("4b1g snd"); ngpSoundOff(); vmu_dbg_step("4b1h ok");')
-          
-          # Add markers inside handleInputFile and initRom
-          s = s.replace('initSysInfo();', 'vmu_dbg_step("4b2a inSys"); initSysInfo();')
-          s = s.replace('if (!initRom())', 'vmu_dbg_step("4b2b initRom"); if (!initRom())')
-          s = s.replace('setFlashSize(m_emuInfo.romSize);', 'vmu_dbg_step("4b2c flash"); setFlashSize(m_emuInfo.romSize); vmu_dbg_step("4b2d ok");')
-          
-          # Add markers inside initRom
-          s = s.replace('int rom_found = 1;', 'int rom_found = 1; vmu_dbg_step("4b2b1 chkSNK");')
-          s = s.replace('if (rom_found)', 'vmu_dbg_step(rom_found ? "4b2b2 snkOK" : "4b2b2 NO_SNK"); if (rom_found)')
           with open(rmain, "w") as f: f.write(s)
 
           # 3. Patch neopopsound.c
@@ -126,6 +135,8 @@ jobs:
           s = s.replace("unsigned char *mame4all_cz80_ram = &mainram[0x3000];", "unsigned char *mame4all_cz80_ram = NULL;")
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
+          echo "=== VERIFY handleInputFile ==="
+          sed -n '225,255p' main/race/main.c
 
       - name: Prepare 76x76 icon.bmp
         shell: bash
