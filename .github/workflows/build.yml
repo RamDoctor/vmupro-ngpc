@@ -21,6 +21,8 @@ jobs:
           rm -rf vmupro-sdk main/race main/libgcc_objs
           git clone --depth 1 https://github.com/AppCakeLtd/vmupro-sdk.git vmupro-sdk
           git clone --depth 1 https://github.com/libretro/RACE.git main/race
+          echo "=== FLASH.C SETFLASHSIZE ==="
+          grep -n -A 35 "void setFlashSize" main/race/flash.c || true
 
       - name: Patch RACE pointers and APIs
         shell: bash
@@ -41,8 +43,6 @@ jobs:
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainrom\[[^\]]+\];', 'unsigned char *mainrom = NULL;', s)
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*cpurom\[[^\]]+\];', 'unsigned char *cpurom = NULL;', s)
-
-          # Fix memset in mem_init so it clears the buffer, NOT the pointer variable!
           s = re.sub(r'memset\s*\(\s*&?mainram\s*,\s*0\s*,\s*sizeof\s*\(\s*mainram\s*\)\s*\);', 'memset(mainram, 0, (64+32+128)*1024);', s)
           s = re.sub(r'memset\s*\(\s*&?cpurom\s*,\s*0\s*,\s*sizeof\s*\(\s*cpurom\s*\)\s*\);', 'memset(cpurom, 0, 256*1024);', s)
 
@@ -57,7 +57,7 @@ jobs:
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c
+          # 2. Patch main/race/main.c: add 4b2a..4b2f step markers
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern void vmu_dbg_step(const char *msg);\nextern size_t g_mainrom_capacity;\n' + s
@@ -69,6 +69,15 @@ jobs:
           s = s.replace("rtc_reset();", 'vmu_dbg_step("4b1e rtc"); rtc_reset();')
           s = s.replace("Z80_Init();", 'vmu_dbg_step("4b1f z80"); Z80_Init();')
           s = s.replace("ngpSoundOff();", 'vmu_dbg_step("4b1g snd"); ngpSoundOff(); vmu_dbg_step("4b1h ok");')
+          
+          # Add markers inside handleInputFile and initRom
+          s = s.replace('initSysInfo();', 'vmu_dbg_step("4b2a inSys"); initSysInfo();')
+          s = s.replace('if (!initRom())', 'vmu_dbg_step("4b2b initRom"); if (!initRom())')
+          s = s.replace('setFlashSize(m_emuInfo.romSize);', 'vmu_dbg_step("4b2c flash"); setFlashSize(m_emuInfo.romSize); vmu_dbg_step("4b2d ok");')
+          
+          # Add markers inside initRom
+          s = s.replace('int rom_found = 1;', 'int rom_found = 1; vmu_dbg_step("4b2b1 chkSNK");')
+          s = s.replace('if (rom_found)', 'vmu_dbg_step(rom_found ? "4b2b2 snkOK" : "4b2b2 NO_SNK"); if (rom_found)')
           with open(rmain, "w") as f: f.write(s)
 
           # 3. Patch neopopsound.c
