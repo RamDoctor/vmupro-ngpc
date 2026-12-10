@@ -22,17 +22,23 @@ extern int *totalpalette;
 
 size_t g_mainrom_capacity = 0;
 
+/* Keep hot framebuffer and DAC ringbuffer in aligned static RAM */
+static uint16_t s_screen_pixels[160 * 152] __attribute__((aligned(4)));
+static uint16_t s_dac_buf[8192] __attribute__((aligned(4)));
+
 static bool g_running = true;
 static bool g_reload_rom = false;
 static bool g_scale_1_5x = true;
 static bool g_show_fps = false;
 static bool g_audio_enabled = true;
 static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto (Audio), 2=30fps (1/2) */
+static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
 
 static int  g_clear_frames = 2;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
+static struct retro_audio_buffer_status_callback g_audio_status_cb = { NULL };
 
 static uint64_t g_scale_us_accum = 0;
 static uint64_t g_push_us_accum = 0;
@@ -50,13 +56,17 @@ void *race_malloc(size_t sz) {
 
 void *race_calloc(size_t n, size_t s) {
     size_t tot = n * s;
+    if (tot == sizeof(s_screen_pixels)) {
+        memset(s_screen_pixels, 0, sizeof(s_screen_pixels));
+        return s_screen_pixels;
+    }
     void *p = race_malloc(tot);
     if (p) memset(p, 0, tot);
     return p;
 }
 
 void race_free(void *ptr) {
-    if (!ptr) return;
+    if (!ptr || ptr == s_screen_pixels || ptr == s_dac_buf) return;
     free((uint8_t *)ptr - 16);
 }
 
@@ -244,6 +254,27 @@ static bool env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
             if (data) *(const char **)data = ROM_DIR;
             return true;
+        case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
+            if (data) g_audio_status_cb = *(const struct retro_audio_buffer_status_callback *)data;
+            else g_audio_status_cb.callback = NULL;
+            return true;
+        case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY:
+            return true;
+        case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+            if (data) {
+                if (g_frameskip_mode == 2) {
+                    *(int *)data = (g_frame_toggle & 1u) ? 0x2 : 0x3;
+                } else {
+                    *(int *)data = 0x3;
+                }
+            }
+            return true;
+        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+            if (data) {
+                *(bool *)data = g_vars_dirty;
+                g_vars_dirty = false;
+            }
+            return true;
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable *var = (struct retro_variable *)data;
             if (var && var->key) {
@@ -260,9 +291,11 @@ static bool env_cb(unsigned cmd, void *data) {
                     return true;
                 }
                 if (strcmp(var->key, "race_frameskip") == 0) {
-                    /* Keep RACE core rendering every frame to prevent VDP corruption;
-                       frameskip is handled cleanly in video_cb below. */
-                    var->value = "disabled";
+                    var->value = (g_frameskip_mode == 1) ? "auto" : "disabled";
+                    return true;
+                }
+                if (strcmp(var->key, "race_frameskip_threshold") == 0) {
+                    var->value = "40";
                     return true;
                 }
             }
@@ -273,35 +306,8 @@ static bool env_cb(unsigned cmd, void *data) {
     }
 }
 
-static inline uint16_t swap16(uint16_t v) {
-    return (uint16_t)((v >> 8) | (v << 8));
-}
-
-static inline uint32_t swap16x2(uint32_t v) {
-    return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
-}
-
-static bool should_skip_present(void) {
-    if (g_frameskip_mode == 2) {
-        /* 30fps (skip every other display push) */
-        return (g_frame_toggle & 1u) != 0;
-    }
-    if (g_frameskip_mode == 1) {
-        /* Auto: skip display push when audio buffer drops low,
-           but always present at least every 2nd frame */
-        if ((g_frame_toggle & 1u) != 0) {
-            uint32_t filled = 0, total = 0;
-            int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-            if (pct >= 0 && pct < 40) return true;
-        }
-    }
-    return false;
-}
-
 static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (!data) return;
-    if (should_skip_present()) return;
-
     uint64_t t0 = vmupro_get_time_us();
 
     if (g_clear_frames > 0) {
@@ -321,24 +327,10 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
         if (sy < 0) sy = 0;
         unsigned cw = (width > 240) ? 240 : width;
         unsigned ch = (height > 240) ? 240 : height;
-        uint32_t line_buf[120];
+        size_t copy_bytes = cw * sizeof(uint16_t);
 
         for (unsigned y = 0; y < ch; y++) {
-            const uint8_t *row = src_bytes + y * pitch;
-            uint16_t *d = dst_fb + (sy + y) * 240 + sx;
-            if (((uintptr_t)row & 3u) == 0 && (cw & 1u) == 0) {
-                const uint32_t *s32 = (const uint32_t *)row;
-                unsigned pairs = cw >> 1;
-                for (unsigned i = 0; i < pairs; i++) {
-                    line_buf[i] = swap16x2(s32[i]);
-                }
-                memcpy(d, line_buf, cw * sizeof(uint16_t));
-            } else {
-                const uint16_t *s = (const uint16_t *)row;
-                uint16_t *lb16 = (uint16_t *)line_buf;
-                for (unsigned x = 0; x < cw; x++) lb16[x] = swap16(s[x]);
-                memcpy(d, lb16, cw * sizeof(uint16_t));
-            }
+            memcpy(dst_fb + (sy + y) * 240 + sx, src_bytes + y * pitch, copy_bytes);
         }
     } else {
         const int sy = 6;
@@ -351,8 +343,8 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
                 const uint32_t *s32 = (const uint32_t *)row;
                 uint32_t *lb = line_buf;
                 for (int i = 0; i < 80; i += 2) {
-                    uint32_t ab = swap16x2(s32[i]);
-                    uint32_t cd = swap16x2(s32[i + 1]);
+                    uint32_t ab = s32[i];
+                    uint32_t cd = s32[i + 1];
                     uint32_t p0 = ab & 0xFFFFu;
                     uint32_t p1 = ab >> 16;
                     uint32_t p2 = cd & 0xFFFFu;
@@ -367,8 +359,8 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
                 uint16_t *lb16 = (uint16_t *)line_buf;
                 int dx = 0;
                 for (int x = 0; x < 160; x += 2) {
-                    uint16_t p0 = swap16(s[x]);
-                    uint16_t p1 = swap16(s[x + 1]);
+                    uint16_t p0 = s[x];
+                    uint16_t p1 = s[x + 1];
                     lb16[dx] = p0; lb16[dx + 1] = p0; lb16[dx + 2] = p1;
                     dx += 3;
                 }
@@ -530,6 +522,7 @@ static void run_pause_menu(void) {
                     break;
                 case 2:
                     g_frameskip_mode = (g_frameskip_mode + 1) % 3;
+                    g_vars_dirty = true;
                     break;
                 case 3:
                     g_scale_1_5x = !g_scale_1_5x;
@@ -564,8 +557,8 @@ static void free_race_buffers(void) {
     if (mainrom)      { race_free(mainrom);      mainrom = NULL; }
     if (mainram)      { race_free(mainram);      mainram = NULL; }
     if (cpurom)       { race_free(cpurom);       cpurom = NULL; }
-    if (dacBufferL)   { race_free(dacBufferL);   dacBufferL = NULL; }
     if (totalpalette) { race_free(totalpalette); totalpalette = NULL; }
+    dacBufferL = NULL;
     g_mainrom_capacity = 0;
 }
 
@@ -609,11 +602,12 @@ void app_main(void) {
         g_mainrom_capacity = (file_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
         mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
         cpurom       = (unsigned char *)race_calloc(1, 256 * 1024);
-        dacBufferL   = (uint16_t *)race_calloc(8192, sizeof(uint16_t));
+        dacBufferL   = s_dac_buf;
+        memset(s_dac_buf, 0, sizeof(s_dac_buf));
         totalpalette = (int *)race_calloc(32 * 32 * 32, sizeof(int));
         mainrom      = (unsigned char *)race_malloc(g_mainrom_capacity);
 
-        if (!mainram || !cpurom || !dacBufferL || !totalpalette || !mainrom) {
+        if (!mainram || !cpurom || !totalpalette || !mainrom) {
             show_step("OOM allocating buffers!", VMUPRO_COLOR_RED);
             vmupro_sleep_ms(1500);
             free_race_buffers();
@@ -680,6 +674,13 @@ void app_main(void) {
 
         while (g_running) {
             g_frame_toggle++;
+
+            if (g_frameskip_mode == 1 && g_audio_status_cb.callback) {
+                uint32_t filled = 0, total = 0;
+                int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
+                if (pct < 0) pct = 0;
+                g_audio_status_cb.callback(true, (unsigned)pct, pct < 40);
+            }
 
             uint64_t t_emu0 = vmupro_get_time_us();
             retro_run();
