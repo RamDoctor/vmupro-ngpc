@@ -26,12 +26,19 @@ static bool g_running = true;
 static bool g_scale_1_5x = true;
 static bool g_show_fps = false;
 static bool g_audio_enabled = true;
+static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2) */
+static bool g_vars_dirty = false;
+static uint32_t g_frame_toggle = 0;
+
 static int  g_clear_frames = 2;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
+static struct retro_audio_buffer_status_callback g_audio_status_cb = { NULL };
 
-static uint64_t g_vid_us_accum = 0;
-static char g_fps_str[48] = "FPS:--.-";
+static uint64_t g_scale_us_accum = 0;
+static uint64_t g_push_us_accum = 0;
+static uint32_t g_vid_frames = 0;
+static char g_fps_str[56] = "FPS:--.-";
 
 /* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
@@ -229,12 +236,35 @@ static bool env_cb(unsigned cmd, void *data) {
         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
             if (data) *(bool *)data = true;
             return true;
+        case RETRO_ENVIRONMENT_GET_INPUT_BITMASKS:
+            return true;
         case RETRO_ENVIRONMENT_GET_GAME_INFO_EXT:
             if (data) *(const struct retro_game_info_ext **)data = &g_game_ext;
             return true;
         case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
             if (data) *(const char **)data = ROM_DIR;
+            return true;
+        case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
+            if (data) g_audio_status_cb = *(const struct retro_audio_buffer_status_callback *)data;
+            else g_audio_status_cb.callback = NULL;
+            return true;
+        case RETRO_ENVIRONMENT_SET_MINIMUM_AUDIO_LATENCY:
+            return true;
+        case RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE:
+            if (data) {
+                if (g_frameskip_mode == 2) {
+                    *(int *)data = (g_frame_toggle & 1u) ? 0x2 : 0x3;
+                } else {
+                    *(int *)data = 0x3;
+                }
+            }
+            return true;
+        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+            if (data) {
+                *(bool *)data = g_vars_dirty;
+                g_vars_dirty = false;
+            }
             return true;
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable *var = (struct retro_variable *)data;
@@ -249,6 +279,14 @@ static bool env_cb(unsigned cmd, void *data) {
                 }
                 if (strcmp(var->key, "race_audio_samplerate") == 0) {
                     var->value = "44100";
+                    return true;
+                }
+                if (strcmp(var->key, "race_frameskip") == 0) {
+                    var->value = (g_frameskip_mode == 1) ? "auto" : "disabled";
+                    return true;
+                }
+                if (strcmp(var->key, "race_frameskip_threshold") == 0) {
+                    var->value = "33";
                     return true;
                 }
             }
@@ -358,8 +396,13 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
         vmupro_draw_text(g_fps_str, 4, 2, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
     }
 
+    uint64_t t1 = vmupro_get_time_us();
     vmupro_push_double_buffer_frame();
-    g_vid_us_accum += (vmupro_get_time_us() - t0);
+    uint64_t t2 = vmupro_get_time_us();
+
+    g_scale_us_accum += (t1 - t0);
+    g_push_us_accum += (t2 - t1);
+    g_vid_frames++;
 }
 
 static void audio_sample_cb(int16_t left, int16_t right) {
@@ -402,6 +445,7 @@ static void input_poll_cb(void) {
 static int16_t input_state_cb(unsigned port, unsigned device, unsigned index, unsigned id) {
     (void)index;
     if (port != 0 || device != RETRO_DEVICE_JOYPAD) return 0;
+    if (id == RETRO_DEVICE_ID_JOYPAD_MASK) return (int16_t)g_input_bits;
     return (g_input_bits & (1 << id)) ? 1 : 0;
 }
 
@@ -418,18 +462,19 @@ void vmu_dbg_step(const char *msg) {
 }
 
 static void run_pause_menu(void) {
-    const int NUM_ITEMS = 6;
+    const int NUM_ITEMS = 7;
     int sel = 0;
     bool in_menu = true;
     char line[48];
+    const char *fs_names[3] = { "OFF", "Auto", "30fps" };
 
     vmupro_audio_clear_ring_buffer();
 
     while (in_menu) {
         vmupro_display_clear(VMUPRO_COLOR_BLACK);
         vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("NGPC MENU", 20, 15, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(g_fps_str, 20, 35, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("NGPC MENU", 12, 12, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(g_fps_str, 12, 30, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
 
         for (int i = 0; i < NUM_ITEMS; i++) {
             const char *pfx = (i == sel) ? "> " : "  ";
@@ -443,24 +488,28 @@ static void run_pause_menu(void) {
                                      g_audio_enabled ? "ON" : "OFF");
                     break;
                 case 2:
+                    vmupro_snprintf(line, sizeof(line), "%sFrameskip: %s", pfx,
+                                     fs_names[g_frameskip_mode]);
+                    break;
+                case 3:
                     vmupro_snprintf(line, sizeof(line), "%sScale: %s", pfx,
                                      g_scale_1_5x ? "1.5x Full" : "1:1 Native");
                     break;
-                case 3:
+                case 4:
                     vmupro_snprintf(line, sizeof(line), "%sFPS HUD: %s", pfx,
                                      g_show_fps ? "ON" : "OFF");
                     break;
-                case 4:
+                case 5:
                     vmupro_snprintf(line, sizeof(line), "%sReset Game", pfx);
                     break;
-                case 5:
+                case 6:
                     vmupro_snprintf(line, sizeof(line), "%sExit to VMUPro OS", pfx);
                     break;
             }
-            vmupro_draw_text(line, 20, 65 + i * 22, col, VMUPRO_COLOR_BLACK);
+            vmupro_draw_text(line, 12, 56 + i * 21, col, VMUPRO_COLOR_BLACK);
         }
 
-        vmupro_draw_text("A:Select  B:Resume", 20, 215, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("A:Select  B:Resume", 12, 218, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
         vmupro_push_double_buffer_frame();
 
         vmupro_btn_read();
@@ -480,16 +529,20 @@ static void run_pause_menu(void) {
                     if (!g_audio_enabled) vmupro_audio_clear_ring_buffer();
                     break;
                 case 2:
-                    g_scale_1_5x = !g_scale_1_5x;
+                    g_frameskip_mode = (g_frameskip_mode + 1) % 3;
+                    g_vars_dirty = true;
                     break;
                 case 3:
-                    g_show_fps = !g_show_fps;
+                    g_scale_1_5x = !g_scale_1_5x;
                     break;
                 case 4:
+                    g_show_fps = !g_show_fps;
+                    break;
+                case 5:
                     retro_reset();
                     in_menu = false;
                     break;
-                case 5:
+                case 6:
                     g_running = false;
                     in_menu = false;
                     break;
@@ -607,7 +660,6 @@ void app_main(void) {
         return;
     }
 
-    /* Start audio subsystem */
     vmupro_audio_start_listen_mode();
 
     show_step("5/5 Starting...", VMUPRO_COLOR_VMUGREEN);
@@ -620,6 +672,15 @@ void app_main(void) {
     uint32_t frame_cnt = 0;
 
     while (g_running) {
+        g_frame_toggle++;
+
+        if (g_frameskip_mode == 1 && g_audio_status_cb.callback) {
+            uint32_t filled = 0, total = 0;
+            int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
+            if (pct < 0) pct = 0;
+            g_audio_status_cb.callback(true, (unsigned)pct, pct < 35);
+        }
+
         uint64_t t_emu0 = vmupro_get_time_us();
         retro_run();
         emu_total_accum += (vmupro_get_time_us() - t_emu0);
@@ -630,7 +691,9 @@ void app_main(void) {
             stat_start_us = next_frame_us;
             frame_cnt = 0;
             emu_total_accum = 0;
-            g_vid_us_accum = 0;
+            g_scale_us_accum = 0;
+            g_push_us_accum = 0;
+            g_vid_frames = 0;
             continue;
         }
 
@@ -638,18 +701,24 @@ void app_main(void) {
         if (frame_cnt >= 60) {
             uint64_t wall_us = vmupro_get_time_us() - stat_start_us;
             unsigned fps_x10 = (wall_us > 0) ? (unsigned)(600000000ULL / wall_us) : 0;
-            unsigned avg_tot = (unsigned)(emu_total_accum / 60);
-            unsigned avg_vid = (unsigned)(g_vid_us_accum / 60);
-            unsigned avg_emu = (avg_tot > avg_vid) ? (avg_tot - avg_vid) : 0;
+            uint64_t tot_vid = g_scale_us_accum + g_push_us_accum;
+            unsigned avg_emu = (unsigned)((emu_total_accum > tot_vid ? (emu_total_accum - tot_vid) : 0) / 60);
+            unsigned avg_s = (g_vid_frames > 0) ? (unsigned)(g_scale_us_accum / g_vid_frames) : 0;
+            unsigned avg_p = (g_vid_frames > 0) ? (unsigned)(g_push_us_accum / g_vid_frames) : 0;
+
             vmupro_snprintf(g_fps_str, sizeof(g_fps_str),
-                             "FPS:%u.%u E:%u.%ums V:%u.%ums",
+                             "FPS:%u.%u E:%ums S:%u.%u P:%u.%u",
                              fps_x10 / 10, fps_x10 % 10,
-                             avg_emu / 1000, (avg_emu % 1000) / 100,
-                             avg_vid / 1000, (avg_vid % 1000) / 100);
+                             avg_emu / 1000,
+                             avg_s / 1000, (avg_s % 1000) / 100,
+                             avg_p / 1000, (avg_p % 1000) / 100);
             vmupro_log(VMUPRO_LOG_INFO, "NGPC", "%s", g_fps_str);
+
             frame_cnt = 0;
             emu_total_accum = 0;
-            g_vid_us_accum = 0;
+            g_scale_us_accum = 0;
+            g_push_us_accum = 0;
+            g_vid_frames = 0;
             stat_start_us = vmupro_get_time_us();
         }
 
