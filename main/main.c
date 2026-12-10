@@ -31,7 +31,7 @@ static bool g_reload_rom = false;
 static bool g_scale_1_5x = true;
 static bool g_show_fps = false;
 static bool g_audio_enabled = true;
-static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto (Audio), 2=30fps (1/2) */
+static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
 
@@ -264,6 +264,8 @@ static bool env_cb(unsigned cmd, void *data) {
             if (data) {
                 if (g_frameskip_mode == 2) {
                     *(int *)data = (g_frame_toggle & 1u) ? 0x2 : 0x3;
+                } else if (g_frameskip_mode == 3) {
+                    *(int *)data = ((g_frame_toggle % 3u) == 0) ? 0x3 : 0x2;
                 } else {
                     *(int *)data = 0x3;
                 }
@@ -455,7 +457,7 @@ static void run_pause_menu(void) {
     int sel = 0;
     bool in_menu = true;
     char line[48];
-    const char *fs_names[3] = { "OFF", "Auto", "30fps" };
+    const char *fs_names[4] = { "OFF", "Auto", "30fps", "20fps" };
 
     vmupro_audio_clear_ring_buffer();
 
@@ -521,7 +523,7 @@ static void run_pause_menu(void) {
                     if (!g_audio_enabled) vmupro_audio_clear_ring_buffer();
                     break;
                 case 2:
-                    g_frameskip_mode = (g_frameskip_mode + 1) % 3;
+                    g_frameskip_mode = (g_frameskip_mode + 1) % 4;
                     g_vars_dirty = true;
                     break;
                 case 3:
@@ -671,6 +673,8 @@ void app_main(void) {
         uint64_t stat_start_us = next_frame_us;
         uint64_t emu_total_accum = 0;
         uint32_t frame_cnt = 0;
+        int consec_skips = 0;
+        bool heavy_skip = true;
 
         while (g_running) {
             g_frame_toggle++;
@@ -679,7 +683,22 @@ void app_main(void) {
                 uint32_t filled = 0, total = 0;
                 int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
                 if (pct < 0) pct = 0;
-                g_audio_status_cb.callback(true, (unsigned)pct, pct < 40);
+
+                if (pct < 20) heavy_skip = true;
+                else if (pct > 45) heavy_skip = false;
+
+                bool want_skip = false;
+                if (pct < 75) {
+                    int max_skips = heavy_skip ? 2 : 1;
+                    want_skip = (consec_skips < max_skips);
+                }
+
+                if (want_skip) consec_skips++;
+                else consec_skips = 0;
+
+                g_audio_status_cb.callback(true, (unsigned)pct, want_skip);
+            } else {
+                consec_skips = 0;
             }
 
             uint64_t t_emu0 = vmupro_get_time_us();
