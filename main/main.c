@@ -24,8 +24,13 @@ size_t g_mainrom_capacity = 0;
 
 static bool g_running = true;
 static bool g_scale_1_5x = true;
+static bool g_show_fps = false;
+static int  g_clear_frames = 2;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
+
+static uint64_t g_vid_us_accum = 0;
+static char g_fps_str[48] = "FPS:--.-";
 
 /* Allocator wrappers for RACE */
 void *race_malloc(size_t sz) {
@@ -247,12 +252,24 @@ static inline uint16_t swap16(uint16_t v) {
     return (uint16_t)((v >> 8) | (v << 8));
 }
 
+static inline uint32_t swap16x2(uint32_t v) {
+    return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+}
+
 static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (!data) return;
+    uint64_t t0 = vmupro_get_time_us();
+
+    if (g_clear_frames > 0) {
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        g_clear_frames--;
+    }
+
     uint16_t *dst_fb = (uint16_t *)vmupro_get_back_buffer();
     if (!dst_fb) return;
 
     const uint8_t *src_bytes = (const uint8_t *)data;
+
     if (!g_scale_1_5x || width != 160 || height != 152) {
         int sx = (240 - (int)width) / 2;
         int sy = (240 - (int)height) / 2;
@@ -260,30 +277,78 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
         if (sy < 0) sy = 0;
         unsigned cw = (width > 240) ? 240 : width;
         unsigned ch = (height > 240) ? 240 : height;
+        uint32_t line_buf[120];
+
         for (unsigned y = 0; y < ch; y++) {
-            const uint16_t *s = (const uint16_t *)(src_bytes + y * pitch);
+            const uint8_t *row = src_bytes + y * pitch;
             uint16_t *d = dst_fb + (sy + y) * 240 + sx;
-            for (unsigned x = 0; x < cw; x++) d[x] = swap16(s[x]);
+            if (((uintptr_t)row & 3u) == 0 && (cw & 1u) == 0) {
+                const uint32_t *s32 = (const uint32_t *)row;
+                unsigned pairs = cw >> 1;
+                for (unsigned i = 0; i < pairs; i++) {
+                    line_buf[i] = swap16x2(s32[i]);
+                }
+                memcpy(d, line_buf, cw * sizeof(uint16_t));
+            } else {
+                const uint16_t *s = (const uint16_t *)row;
+                uint16_t *lb16 = (uint16_t *)line_buf;
+                for (unsigned x = 0; x < cw; x++) lb16[x] = swap16(s[x]);
+                memcpy(d, lb16, cw * sizeof(uint16_t));
+            }
         }
     } else {
-        int sy = 6;
+        const int sy = 6;
+        uint32_t line_buf[120];
+
         for (int y = 0; y < 152; y++) {
-            const uint16_t *s = (const uint16_t *)(src_bytes + (size_t)y * pitch);
+            const uint8_t *row = src_bytes + (size_t)y * pitch;
+
+            if (((uintptr_t)row & 3u) == 0) {
+                const uint32_t *s32 = (const uint32_t *)row;
+                uint32_t *lb = line_buf;
+                for (int i = 0; i < 80; i += 2) {
+                    uint32_t ab = swap16x2(s32[i]);
+                    uint32_t cd = swap16x2(s32[i + 1]);
+                    uint32_t p0 = ab & 0xFFFFu;
+                    uint32_t p1 = ab >> 16;
+                    uint32_t p2 = cd & 0xFFFFu;
+                    uint32_t p3 = cd >> 16;
+                    lb[0] = p0 | (p0 << 16);
+                    lb[1] = p1 | (p2 << 16);
+                    lb[2] = p2 | (p3 << 16);
+                    lb += 3;
+                }
+            } else {
+                const uint16_t *s = (const uint16_t *)row;
+                uint16_t *lb16 = (uint16_t *)line_buf;
+                int dx = 0;
+                for (int x = 0; x < 160; x += 2) {
+                    uint16_t p0 = swap16(s[x]);
+                    uint16_t p1 = swap16(s[x + 1]);
+                    lb16[dx] = p0; lb16[dx + 1] = p0; lb16[dx + 2] = p1;
+                    dx += 3;
+                }
+            }
+
             int y1 = sy + (y * 3) / 2;
-            int y2 = sy + (y * 3 + 1) / 2;
-            uint16_t *d1 = dst_fb + y1 * 240;
-            uint16_t *d2 = (y2 < 240 && y2 != y1) ? (dst_fb + y2 * 240) : NULL;
-            int dx = 0;
-            for (int x = 0; x < 160; x += 2) {
-                uint16_t p0 = swap16(s[x]);
-                uint16_t p1 = swap16(s[x + 1]);
-                d1[dx] = p0; d1[dx + 1] = p0; d1[dx + 2] = p1;
-                if (d2) { d2[dx] = p0; d2[dx + 1] = p0; d2[dx + 2] = p1; }
-                dx += 3;
+            memcpy(dst_fb + y1 * 240, line_buf, 240 * sizeof(uint16_t));
+
+            if (y & 1) {
+                int y2 = y1 + 1;
+                if (y2 < 240) {
+                    memcpy(dst_fb + y2 * 240, line_buf, 240 * sizeof(uint16_t));
+                }
             }
         }
     }
+
+    if (g_show_fps) {
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text(g_fps_str, 4, 2, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+    }
+
     vmupro_push_double_buffer_frame();
+    g_vid_us_accum += (vmupro_get_time_us() - t0);
 }
 
 static void audio_sample_cb(int16_t left, int16_t right) { (void)left; (void)right; }
@@ -317,7 +382,82 @@ static void show_step(const char *msg, vmupro_color_t col) {
 
 void vmu_dbg_step(const char *msg) {
     show_step(msg, VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(200);
+    vmupro_sleep_ms(50);
+}
+
+static void run_pause_menu(void) {
+    const int NUM_ITEMS = 5;
+    int sel = 0;
+    bool in_menu = true;
+    char line[48];
+
+    while (in_menu) {
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_set_font(VMUPRO_FONT_SMALL);
+        vmupro_draw_text("NGPC MENU", 20, 20, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(g_fps_str, 20, 40, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+
+        for (int i = 0; i < NUM_ITEMS; i++) {
+            const char *pfx = (i == sel) ? "> " : "  ";
+            vmupro_color_t col = (i == sel) ? VMUPRO_COLOR_VMUGREEN : VMUPRO_COLOR_WHITE;
+            switch (i) {
+                case 0:
+                    vmupro_snprintf(line, sizeof(line), "%sResume Game", pfx);
+                    break;
+                case 1:
+                    vmupro_snprintf(line, sizeof(line), "%sScale: %s", pfx,
+                                     g_scale_1_5x ? "1.5x Full" : "1:1 Native");
+                    break;
+                case 2:
+                    vmupro_snprintf(line, sizeof(line), "%sFPS HUD: %s", pfx,
+                                     g_show_fps ? "ON" : "OFF");
+                    break;
+                case 3:
+                    vmupro_snprintf(line, sizeof(line), "%sReset Game", pfx);
+                    break;
+                case 4:
+                    vmupro_snprintf(line, sizeof(line), "%sExit to VMUPro OS", pfx);
+                    break;
+            }
+            vmupro_draw_text(line, 20, 75 + i * 24, col, VMUPRO_COLOR_BLACK);
+        }
+
+        vmupro_draw_text("A:Select  B:Resume", 20, 210, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+
+        vmupro_btn_read();
+        if (vmupro_btn_pressed(DPad_Up)) {
+            sel = (sel + NUM_ITEMS - 1) % NUM_ITEMS;
+        } else if (vmupro_btn_pressed(DPad_Down)) {
+            sel = (sel + 1) % NUM_ITEMS;
+        } else if (vmupro_btn_pressed(Btn_B) || vmupro_btn_pressed(Btn_Bottom)) {
+            in_menu = false;
+        } else if (vmupro_btn_pressed(Btn_A)) {
+            switch (sel) {
+                case 0:
+                    in_menu = false;
+                    break;
+                case 1:
+                    g_scale_1_5x = !g_scale_1_5x;
+                    break;
+                case 2:
+                    g_show_fps = !g_show_fps;
+                    break;
+                case 3:
+                    retro_reset();
+                    in_menu = false;
+                    break;
+                case 4:
+                    g_running = false;
+                    in_menu = false;
+                    break;
+            }
+        }
+        vmupro_sleep_ms(16);
+    }
+
+    g_clear_frames = 2;
+    g_input_bits = 0;
 }
 
 static void free_race_buffers(void) {
@@ -355,7 +495,6 @@ void app_main(void) {
     }
 
     show_step("1/5 Alloc buffers...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(150);
 
     g_mainrom_capacity = (file_sz > (2 * 1024 * 1024)) ? (4 * 1024 * 1024) : (2 * 1024 * 1024);
     mainram      = (unsigned char *)race_calloc(1, (64 + 32 + 128) * 1024);
@@ -376,7 +515,6 @@ void app_main(void) {
     memset(mainrom, 0xFF, g_mainrom_capacity);
 
     show_step("2/5 Reading ROM...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(150);
 
     FILE *fp = fopen(rom_path, "rb");
     if (!fp || fread(mainrom, 1, file_sz, fp) != file_sz) {
@@ -398,7 +536,6 @@ void app_main(void) {
     }
 
     show_step("3/5 retro_init...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(150);
 
     memset(&g_game_ext, 0, sizeof(g_game_ext));
     g_game_ext.full_path = rom_path;
@@ -415,7 +552,6 @@ void app_main(void) {
     retro_init();
 
     show_step("4/5 retro_load_game...", VMUPRO_COLOR_WHITE);
-    vmupro_sleep_ms(150);
 
     struct retro_game_info game = { .path = rom_path, .data = mainrom, .size = actual_rom_sz, .meta = NULL };
     bool ok = retro_load_game(&game);
@@ -429,21 +565,63 @@ void app_main(void) {
         return;
     }
 
-    show_step("5/5 Starting frame 1...", VMUPRO_COLOR_VMUGREEN);
-    vmupro_sleep_ms(150);
-    vmupro_display_clear(VMUPRO_COLOR_BLACK);
-    vmupro_push_double_buffer_frame();
+    show_step("5/5 Starting...", VMUPRO_COLOR_VMUGREEN);
+    g_clear_frames = 2;
+
+    const uint64_t FRAME_US = 16667;
+    uint64_t next_frame_us = vmupro_get_time_us();
+    uint64_t stat_start_us = next_frame_us;
+    uint64_t emu_total_accum = 0;
+    uint32_t frame_cnt = 0;
 
     while (g_running) {
+        uint64_t t_emu0 = vmupro_get_time_us();
         retro_run();
+        emu_total_accum += (vmupro_get_time_us() - t_emu0);
 
-        if (vmupro_btn_held(Btn_Bottom) && vmupro_btn_pressed(Btn_B)) {
-            g_running = false;
-        } else if (vmupro_btn_pressed(Btn_Bottom)) {
-            g_scale_1_5x = !g_scale_1_5x;
-            vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        if (vmupro_btn_pressed(Btn_Bottom)) {
+            run_pause_menu();
+            next_frame_us = vmupro_get_time_us();
+            stat_start_us = next_frame_us;
+            frame_cnt = 0;
+            emu_total_accum = 0;
+            g_vid_us_accum = 0;
+            continue;
         }
-        vmupro_sleep_ms(16);
+
+        frame_cnt++;
+        if (frame_cnt >= 60) {
+            uint64_t wall_us = vmupro_get_time_us() - stat_start_us;
+            unsigned fps_x10 = (wall_us > 0) ? (unsigned)(600000000ULL / wall_us) : 0;
+            unsigned avg_tot = (unsigned)(emu_total_accum / 60);
+            unsigned avg_vid = (unsigned)(g_vid_us_accum / 60);
+            unsigned avg_emu = (avg_tot > avg_vid) ? (avg_tot - avg_vid) : 0;
+            vmupro_snprintf(g_fps_str, sizeof(g_fps_str),
+                             "FPS:%u.%u E:%u.%ums V:%u.%ums",
+                             fps_x10 / 10, fps_x10 % 10,
+                             avg_emu / 1000, (avg_emu % 1000) / 100,
+                             avg_vid / 1000, (avg_vid % 1000) / 100);
+            vmupro_log(VMUPRO_LOG_INFO, "NGPC", "%s", g_fps_str);
+            frame_cnt = 0;
+            emu_total_accum = 0;
+            g_vid_us_accum = 0;
+            stat_start_us = vmupro_get_time_us();
+        }
+
+        next_frame_us += FRAME_US;
+        uint64_t now = vmupro_get_time_us();
+        if (now < next_frame_us) {
+            uint64_t rem = next_frame_us - now;
+            if (rem > 12000) {
+                vmupro_sleep_ms((uint32_t)((rem - 2000) / 1000));
+                now = vmupro_get_time_us();
+            }
+            if (now < next_frame_us) {
+                vmupro_delay_us(next_frame_us - now);
+            }
+        } else if (now - next_frame_us > 50000) {
+            next_frame_us = now;
+        }
     }
 
     retro_unload_game();
@@ -451,4 +629,3 @@ void app_main(void) {
     free_race_buffers();
     vmupro_stop_double_buffer_renderer();
 }
-/* END OF MAIN.C */
