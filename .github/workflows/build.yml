@@ -79,7 +79,7 @@ jobs:
           s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c: dynamic dacBufferL + replace slow software double DC blocker with 32-bit int
+          # 3. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -118,8 +118,8 @@ jobs:
 
           # 4. Patch graphics.h & graphics.c:
           #    - dynamic totalpalette
-          #    - pre-swap RGB565 in palette_init16 (eliminates swap16 in video_cb)
-          #    - latch skipRender at scanlineY==0 (fixes sprite/tile corruption on frameskip)
+          #    - pre-swap RGB565 in palette_init16
+          #    - latch skipRender at scanlineY==0
           gh_path = "main/race/graphics.h"
           with open(gh_path, "r") as f: s = f.read()
           s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
@@ -140,13 +140,17 @@ jobs:
                      s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 5. Route sprintf/snprintf to vmupro_snprintf
+          # 5. Patch tlcs900h.c: replace ldiv() cross-file calls with inline / and %
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
           s = re.sub(r'sprintf\s*\(\s*tz\s*,', 'vmupro_snprintf(tz, 32,', s)
+          s = s.replace("ldiv_t res;", "long q, r;")
+          s = s.replace("res = ldiv(i,j);", "q = i / j; r = i % j;")
+          s = s.replace("res.quot", "q").replace("res.rem", "r")
           with open(tlcs_path, "w") as f: f.write(s)
 
+          # 6. Route sprintf/snprintf in libretro.c
           lr_path = "main/race/libretro/libretro.c"
           with open(lr_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -154,7 +158,7 @@ jobs:
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
           with open(lr_path, "w") as f: f.write(s)
 
-          # 6. Patch cz80_support.c pointers
+          # 7. Patch cz80_support.c pointers
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
@@ -222,7 +226,7 @@ jobs:
           rm -f sdkconfig dependencies.lock
           idf.py set-target esp32s3
           idf.py build
-          idf.py size
+          xtensa-esp32s3-elf-size build/vmupro_ngpc.elf
           "$PACKER" --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
           cp vmupro_ngpc.vmupack "$ROOT/out/ngpc.vmupack"
 
