@@ -25,6 +25,7 @@ size_t g_mainrom_capacity = 0;
 static bool g_running = true;
 static bool g_scale_1_5x = true;
 static bool g_show_fps = false;
+static bool g_audio_enabled = true;
 static int  g_clear_frames = 2;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
@@ -237,9 +238,19 @@ static bool env_cb(unsigned cmd, void *data) {
             return true;
         case RETRO_ENVIRONMENT_GET_VARIABLE: {
             struct retro_variable *var = (struct retro_variable *)data;
-            if (var && var->key && strcmp(var->key, "race_language") == 0) {
-                var->value = "english";
-                return true;
+            if (var && var->key) {
+                if (strcmp(var->key, "race_language") == 0) {
+                    var->value = "english";
+                    return true;
+                }
+                if (strcmp(var->key, "race_audio_quality") == 0) {
+                    var->value = "fast";
+                    return true;
+                }
+                if (strcmp(var->key, "race_audio_samplerate") == 0) {
+                    var->value = "44100";
+                    return true;
+                }
             }
             return false;
         }
@@ -351,8 +362,29 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
     g_vid_us_accum += (vmupro_get_time_us() - t0);
 }
 
-static void audio_sample_cb(int16_t left, int16_t right) { (void)left; (void)right; }
-static size_t audio_batch_cb(const int16_t *data, size_t frames) { (void)data; return frames; }
+static void audio_sample_cb(int16_t left, int16_t right) {
+    if (!g_audio_enabled) return;
+    int16_t mono = (int16_t)(((int32_t)left + (int32_t)right) >> 1);
+    vmupro_audio_add_stream_samples(&mono, 1, VMUPRO_AUDIO_MONO, true);
+}
+
+static size_t audio_batch_cb(const int16_t *data, size_t frames) {
+    if (!g_audio_enabled || !data || frames == 0) return frames;
+    static int16_t mono_buf[1024];
+    size_t remaining = frames;
+    const int16_t *src = data;
+
+    while (remaining > 0) {
+        size_t chunk = (remaining > 1024) ? 1024 : remaining;
+        for (size_t i = 0; i < chunk; i++) {
+            mono_buf[i] = (int16_t)(((int32_t)src[i * 2] + (int32_t)src[i * 2 + 1]) >> 1);
+        }
+        vmupro_audio_add_stream_samples(mono_buf, (int)chunk, VMUPRO_AUDIO_MONO, true);
+        src += chunk * 2;
+        remaining -= chunk;
+    }
+    return frames;
+}
 
 static void input_poll_cb(void) {
     vmupro_btn_read();
@@ -386,16 +418,18 @@ void vmu_dbg_step(const char *msg) {
 }
 
 static void run_pause_menu(void) {
-    const int NUM_ITEMS = 5;
+    const int NUM_ITEMS = 6;
     int sel = 0;
     bool in_menu = true;
     char line[48];
 
+    vmupro_audio_clear_ring_buffer();
+
     while (in_menu) {
         vmupro_display_clear(VMUPRO_COLOR_BLACK);
         vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("NGPC MENU", 20, 20, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(g_fps_str, 20, 40, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("NGPC MENU", 20, 15, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text(g_fps_str, 20, 35, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
 
         for (int i = 0; i < NUM_ITEMS; i++) {
             const char *pfx = (i == sel) ? "> " : "  ";
@@ -405,24 +439,28 @@ static void run_pause_menu(void) {
                     vmupro_snprintf(line, sizeof(line), "%sResume Game", pfx);
                     break;
                 case 1:
+                    vmupro_snprintf(line, sizeof(line), "%sAudio: %s", pfx,
+                                     g_audio_enabled ? "ON" : "OFF");
+                    break;
+                case 2:
                     vmupro_snprintf(line, sizeof(line), "%sScale: %s", pfx,
                                      g_scale_1_5x ? "1.5x Full" : "1:1 Native");
                     break;
-                case 2:
+                case 3:
                     vmupro_snprintf(line, sizeof(line), "%sFPS HUD: %s", pfx,
                                      g_show_fps ? "ON" : "OFF");
                     break;
-                case 3:
+                case 4:
                     vmupro_snprintf(line, sizeof(line), "%sReset Game", pfx);
                     break;
-                case 4:
+                case 5:
                     vmupro_snprintf(line, sizeof(line), "%sExit to VMUPro OS", pfx);
                     break;
             }
-            vmupro_draw_text(line, 20, 75 + i * 24, col, VMUPRO_COLOR_BLACK);
+            vmupro_draw_text(line, 20, 65 + i * 22, col, VMUPRO_COLOR_BLACK);
         }
 
-        vmupro_draw_text("A:Select  B:Resume", 20, 210, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        vmupro_draw_text("A:Select  B:Resume", 20, 215, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
         vmupro_push_double_buffer_frame();
 
         vmupro_btn_read();
@@ -438,16 +476,20 @@ static void run_pause_menu(void) {
                     in_menu = false;
                     break;
                 case 1:
-                    g_scale_1_5x = !g_scale_1_5x;
+                    g_audio_enabled = !g_audio_enabled;
+                    if (!g_audio_enabled) vmupro_audio_clear_ring_buffer();
                     break;
                 case 2:
-                    g_show_fps = !g_show_fps;
+                    g_scale_1_5x = !g_scale_1_5x;
                     break;
                 case 3:
+                    g_show_fps = !g_show_fps;
+                    break;
+                case 4:
                     retro_reset();
                     in_menu = false;
                     break;
-                case 4:
+                case 5:
                     g_running = false;
                     in_menu = false;
                     break;
@@ -565,6 +607,9 @@ void app_main(void) {
         return;
     }
 
+    /* Start audio subsystem */
+    vmupro_audio_start_listen_mode();
+
     show_step("5/5 Starting...", VMUPRO_COLOR_VMUGREEN);
     g_clear_frames = 2;
 
@@ -624,6 +669,7 @@ void app_main(void) {
         }
     }
 
+    vmupro_audio_exit_listen_mode();
     retro_unload_game();
     retro_deinit();
     free_race_buffers();
