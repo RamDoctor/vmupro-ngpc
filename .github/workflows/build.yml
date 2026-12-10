@@ -61,7 +61,6 @@ jobs:
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern size_t g_mainrom_capacity;\n' + s
 
-          # Safe copy in handleInputFile
           safe_in = """
           if (mainrom != romData) {
               memset(mainrom, 0xFF, (g_mainrom_capacity > 0) ? g_mainrom_capacity : MAINROM_SIZE_MAX);
@@ -71,7 +70,6 @@ jobs:
           s = re.sub(r'memset\s*\(\s*mainrom\s*,\s*0xFF\s*,\s*MAINROM_SIZE_MAX\s*\);\s*m_emuInfo\.romSize\s*=\s*size;\s*memcpy\s*\(\s*mainrom\s*,\s*romData\s*,\s*size\s*\);',
                      'm_emuInfo.romSize = size;' + safe_in, s)
 
-          # Accept ROM if color flag at 0x23 is valid (for homebrew/translations)
           fallback_snk = """
           if (!rom_found && (mainrom[0x23] == 0x10 || mainrom[0x23] == 0x00)) {
               rom_found = 1;
@@ -81,16 +79,47 @@ jobs:
           s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c: dynamic allocation for dacBufferL
+          # 3. Patch neopopsound.c: dynamic dacBufferL + replace slow software double DC blocker with 32-bit int
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
           s = s.replace("uint16_t dacBufferL[DAC_BUFFERSIZE];", "uint16_t *dacBufferL = NULL;")
           alloc_snd = "\n   if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));\n"
-          s = s.replace("void sound_update(void)\n{", "void sound_update(void)\n{" + alloc_snd)
+          s = s.replace("void sound_update(uint16_t* chip_buffer, int length_bytes)\n{", "void sound_update(uint16_t* chip_buffer, int length_bytes)\n{" + alloc_snd)
+
+          fast_dc = """static int32_t dcblock_xprev = 0;
+          static int32_t dcblock_yprev = 0;
+          static int32_t dcblock_loss_q15 = 47;
+
+          void sound_update(uint16_t* chip_buffer, int length_bytes)
+          {
+             if (!dacBufferL) dacBufferL = (uint16_t *)calloc(DAC_BUFFERSIZE, sizeof(uint16_t));
+             length_bytes >>= 1;
+             while (length_bytes)
+             {
+                int32_t x = (int32_t)((sample_chip_tone() + sample_chip_noise()) >> 1);
+                int32_t y = ((x - dcblock_xprev) << 8) + dcblock_yprev - ((dcblock_yprev * dcblock_loss_q15) >> 15);
+                int32_t st;
+                dcblock_xprev = x;
+                dcblock_yprev = y;
+                st = (y + 128) >> 8;
+                if (st >  32767) st =  32767;
+                if (st < -32768) st = -32768;
+                *(chip_buffer++) = (uint16_t)(int16_t)st;
+                length_bytes--;
+             }
+          }"""
+          s = re.sub(r'static double dcblock_xprev[\s\S]*?void sound_update\([^)]*\)\s*\{[\s\S]*?^\}',
+                     fast_dc, s, count=1, flags=re.MULTILINE)
+          s = re.sub(r'if\s*\(\s*SampleRate\s*==\s*48000\s*\)[\s\S]*?dcblock_r\s*=\s*0\.99858;[^\n]*',
+                     'if (SampleRate == 48000) dcblock_loss_q15 = 43;\n\telse if (SampleRate == 32000) dcblock_loss_q15 = 64;\n\telse dcblock_loss_q15 = 47;\n\tdcblock_xprev = 0;\n\tdcblock_yprev = 0;',
+                     s, count=1)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c: dynamic allocation for totalpalette
+          # 4. Patch graphics.h & graphics.c:
+          #    - dynamic totalpalette
+          #    - pre-swap RGB565 in palette_init16 (eliminates swap16 in video_cb)
+          #    - latch skipRender at scanlineY==0 (fixes sprite/tile corruption on frameskip)
           gh_path = "main/race/graphics.h"
           with open(gh_path, "r") as f: s = f.read()
           s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
@@ -101,9 +130,17 @@ jobs:
           s = re.sub(r'int\s+totalpalette\[[^\]]+\];', 'int *totalpalette = NULL;', s)
           alloc_pal = "\n   if (!totalpalette) totalpalette = (int *)calloc(32*32*32, sizeof(int));\n"
           s = s.replace("void graphics_init(void)\n{", "void graphics_init(void)\n{" + alloc_pal)
+
+          s = re.sub(r'(void palette_init16\([^)]*\)\s*\{[\s\S]*?)(\n\})',
+                     r'\1\n    for (i = 0; i < 4096; i++) { uint16_t c = (uint16_t)totalpalette[i]; totalpalette[i] = (int)((c >> 8) | (c << 8)); }\2',
+                     s, count=1)
+
+          s = re.sub(r'(void myGraphicsBlitLine\s*\(\s*unsigned char render\s*\)[^{]*\{)',
+                     r'\1\n   static unsigned char s_frame_render = 1;\n   if (*scanlineY == 0) s_frame_render = render;\n   render = s_frame_render;',
+                     s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 5. Route sprintf/snprintf to vmupro_snprintf (avoid missing libc symbols)
+          # 5. Route sprintf/snprintf to vmupro_snprintf
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -185,6 +222,7 @@ jobs:
           rm -f sdkconfig dependencies.lock
           idf.py set-target esp32s3
           idf.py build
+          idf.py size
           "$PACKER" --appname vmupro_ngpc --icon icon.bmp --meta ./metadata.json --debug true
           cp vmupro_ngpc.vmupack "$ROOT/out/ngpc.vmupack"
 
