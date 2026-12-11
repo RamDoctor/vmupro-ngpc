@@ -28,7 +28,7 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h: remove ROM_INDEX asm barrier & optimize tlcsMemReadB/W/L
+          # 1. Patch race-memory.h: remove ROM_INDEX asm barrier & optimize get_address + tlcsMemRead/Write
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
@@ -37,6 +37,43 @@ jobs:
 
           s = re.sub(r'#if defined\(__GNUC__\)\s*#define ROM_INDEX\(i\)[\s\S]*?#else\s*#define ROM_INDEX\(i\) \(i\)\s*#endif',
                      '#define ROM_INDEX(i) (i)', s, count=1)
+
+          fast_get_addr = """static INLINE unsigned char *get_address(unsigned int addr)
+          {
+             addr &= 0x00FFFFFFu;
+             if (addr >= 0x00200000u)
+             {
+                if (addr < 0x00400000u) return &mainrom[addr - 0x00200000u];
+                if (addr < 0x00800000u) return 0;
+                if (addr < 0x00A00000u) return &mainrom[addr - 0x00600000u];
+                if (addr < 0x00FF0000u) return 0;
+                return &cpurom[addr - 0x00FF0000u];
+             }
+             if (addr >= 0x00004000u && addr < 0x00018000u)
+             {
+                if (__builtin_expect((addr & 0xFFFFFC00u) == 0x6C00u, 0))
+                {
+                   switch (addr)
+                   {
+                      case 0x6F80: mainram[addr - 0x00004000u] = 0xFF; break;
+                      case 0x6F81: mainram[addr - 0x00004000u] = 0x03; break;
+                      case 0x6F85: mainram[addr - 0x00004000u] = 0x00; break;
+                      case 0x6F82: mainram[addr - 0x00004000u] = ngpInputState; break;
+                      case 0x6DA2: mainram[addr - 0x00004000u] = 0x80; break;
+                   }
+                }
+                return &mainram[addr - 0x00004000u];
+             }
+             if (addr < 0x000008A0u)
+                return &cpuram[addr];
+             return 0;
+          }"""
+
+          s, n_ga = re.subn(
+              r'static INLINE unsigned char \*get_address\([\s\S]*?return 0;\s*/\* Flavor ERROR \*/\s*\}',
+              fast_get_addr, s, count=1
+          )
+          assert n_ga == 1, "Failed to patch get_address in race-memory.h"
 
           fast_mem_read = """static INLINE unsigned char tlcsMemReadB(unsigned int addr)
           {
@@ -107,12 +144,71 @@ jobs:
              return (unsigned int)(gA[0] | (gA[1] << 8) | (gA[2] << 16) | ((unsigned int)gA[3] << 24));
           }"""
 
-          s_new, n_sub = re.subn(
+          s, n_mr = re.subn(
               r'static INLINE unsigned char tlcsMemReadB\([\s\S]*?return i;\s*\}',
               fast_mem_read, s, count=1
           )
-          assert n_sub == 1, "Failed to patch tlcsMemReadB/W/L in race-memory.h"
-          with open(h_path, "w") as f: f.write(s_new)
+          assert n_mr == 1, "Failed to patch tlcsMemReadB/W/L in race-memory.h"
+
+          fast_mem_write = """static INLINE void tlcsMemWriteB(unsigned int addr, unsigned char data)
+          {
+             addr &= 0x00FFFFFFu;
+             if (addr >= 0x00004000u && addr < 0x00018000u)
+             {
+                if (__builtin_expect(addr == 0x87E2u && mainram[0x47F0] != 0xAA, 0))
+                   return;
+                mainram[addr - 0x00004000u] = data;
+                return;
+             }
+             if (addr < 0x000008A0u)
+             {
+                switch(addr)
+                {
+                   case 0xA0:
+                      if (cpuram[0xB8] == 0x55 && cpuram[0xB9] == 0xAA)
+                         Write_SoundChipNoise(data);
+                      break;
+                   case 0xA1:
+                      if (cpuram[0xB8] == 0x55 && cpuram[0xB9] == 0xAA)
+                         Write_SoundChipTone(data);
+                      break;
+                   case 0xA2:
+                      ngpSoundExecute();
+                      if (cpuram[0xB8] == 0xAA)
+                         dac_writeL(data);
+                      break;
+                   case 0xB8:
+                   case 0xB9:
+                      switch(data)
+                      {
+                         case 0x55: ngpSoundStart(); break;
+                         case 0xAA: ngpSoundExecute(); ngpSoundOff(); break;
+                      }
+                      break;
+                   case 0xBA:
+                      ngpSoundExecute();
+          #if defined(DRZ80) || defined(CZ80)
+                      Z80_Cause_Interrupt(Z80_NMI_INT);
+          #else
+                      z80Interrupt(Z80NMI);
+          #endif
+                      break;
+                }
+                cpuram[addr] = data;
+                return;
+             }
+             if (addr >= 0x00200000u && addr < 0x00400000u)
+                flashChipWrite(addr, data);
+             else if (addr >= 0x00800000u && addr < 0x00A00000u)
+                flashChipWrite(addr, data);
+          }"""
+
+          s, n_mw = re.subn(
+              r'static INLINE void tlcsMemWriteB\([\s\S]*?flashChipWrite\(addr, data\);\s*\}',
+              fast_mem_write, s, count=1
+          )
+          assert n_mw == 1, "Failed to patch tlcsMemWriteB in race-memory.h"
+          with open(h_path, "w") as f: f.write(s)
 
           # 2. Patch race-memory.c: PSRAM mainram/cpurom + fast internal-SRAM cpuram
           c_path = "main/race/race-memory.c"
@@ -210,9 +306,6 @@ jobs:
           with open(snd_path, "w") as f: f.write(s)
 
           # 6. Patch graphics.h & graphics.c:
-          #    - dynamic totalpalette
-          #    - pre-swap RGB565 in palette_init16
-          #    - latch skipRender at scanlineY==0
           gh_path = "main/race/graphics.h"
           with open(gh_path, "r") as f: s = f.read()
           s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
@@ -233,7 +326,7 @@ jobs:
                      s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 7. Patch tlcs900h.c: replace ldiv() cross-file calls with inline / and %
+          # 7. Patch tlcs900h.c: inline tlcs_step, replace ldiv(), direct mainram[0x4000] check
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -241,6 +334,8 @@ jobs:
           s = s.replace("ldiv_t res;", "long q, r;")
           s = s.replace("res = ldiv(i,j);", "q = i / j; r = i % j;")
           s = s.replace("res.quot", "q").replace("res.rem", "r")
+          s = s.replace("static int tlcs_step(void)", "static INLINE int tlcs_step(void)")
+          s = s.replace("tlcsMemReadB(0x8000)", "mainram[0x4000]")
           with open(tlcs_path, "w") as f: f.write(s)
 
           # 8. Route sprintf/snprintf in libretro.c
