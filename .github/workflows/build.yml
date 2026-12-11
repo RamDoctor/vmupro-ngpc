@@ -234,7 +234,14 @@ jobs:
           s = s.replace("cpuram = &mainram[128*1024];", "cpuram = s_cpuram_fast;\n\t\t\tmemset(cpuram, 0, 0x8A0);")
           with open(c_path, "w") as f: f.write(s)
 
-          # 3. Patch sound.c: fix 2x Z80 clock bug in ngpSoundExecute
+          # 3. Patch state.c: save & restore cpuram from fast s_cpuram_fast instead of &mainram[0x20000]
+          st_path = "main/race/state.c"
+          with open(st_path, "r") as f: s = f.read()
+          assert "&mainram[0x20000]" in s, "Expected &mainram[0x20000] in state.c"
+          s = s.replace("&mainram[0x20000]", "cpuram")
+          with open(st_path, "w") as f: f.write(s)
+
+          # 4. Patch sound.c: fix 2x Z80 clock bug in ngpSoundExecute
           sndc_path = "main/race/sound.c"
           with open(sndc_path, "r") as f: s = f.read()
           s_new, n_sub = re.subn(
@@ -245,7 +252,7 @@ jobs:
           assert n_sub == 1, "Failed to patch ngpSoundExecute in sound.c"
           with open(sndc_path, "w") as f: f.write(s_new)
 
-          # 4. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
+          # 5. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern size_t g_mainrom_capacity;\n' + s
@@ -268,7 +275,7 @@ jobs:
           s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
           with open(rmain, "w") as f: f.write(s)
 
-          # 5. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
+          # 6. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -305,7 +312,7 @@ jobs:
                      s, count=1)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 6. Patch graphics.h & graphics.c:
+          # 7. Patch graphics.h & graphics.c:
           gh_path = "main/race/graphics.h"
           with open(gh_path, "r") as f: s = f.read()
           s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
@@ -326,7 +333,7 @@ jobs:
                      s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 7. Patch tlcs900h.c: inline tlcs_step, replace ldiv(), direct mainram[0x4000] check
+          # 8. Patch tlcs900h.c: inline tlcs_step, replace ldiv(), direct mainram[0x4000] check
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -338,7 +345,7 @@ jobs:
           s = s.replace("tlcsMemReadB(0x8000)", "mainram[0x4000]")
           with open(tlcs_path, "w") as f: f.write(s)
 
-          # 8. Route sprintf/snprintf in libretro.c
+          # 9. Route sprintf/snprintf in libretro.c
           lr_path = "main/race/libretro/libretro.c"
           with open(lr_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -346,7 +353,7 @@ jobs:
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
           with open(lr_path, "w") as f: f.write(s)
 
-          # 9. Patch cz80_support.c pointers
+          # 10. Patch cz80_support.c pointers
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
