@@ -869,11 +869,15 @@ static void format_uptime_clock(char *out, size_t out_sz) {
 static void run_sleep_standby(void) {
     uint8_t prev_bright = vmupro_get_global_brightness();
     vmupro_audio_clear_ring_buffer();
-    for (int i = 0; i < 2; i++) {
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-    }
     vmupro_set_global_brightness(0);
+
+    /* Flush both double-buffers and give SPI LCD DMA time to clear the glass */
+    for (int i = 0; i < 4; i++) {
+        uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
+        if (fb) memset(fb, 0, 240 * 240 * 2);
+        vmupro_push_double_buffer_frame();
+        vmupro_sleep_ms(35);
+    }
 
     /* Wait until user releases the 3-second hold on the sleep button */
     while (vmupro_btn_held(Btn_Power)) {
