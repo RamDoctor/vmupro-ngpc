@@ -28,14 +28,93 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h & race-memory.c (Dynamically allocated in PSRAM)
+          # 1. Patch race-memory.h: remove ROM_INDEX asm barrier & optimize tlcsMemReadB/W/L
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
           s = s.replace("extern unsigned char mainrom[];", "extern unsigned char *mainrom;")
           s = s.replace("extern unsigned char cpurom[];", "extern unsigned char *cpurom;")
-          with open(h_path, "w") as f: f.write(s)
 
+          s = re.sub(r'#if defined\(__GNUC__\)\s*#define ROM_INDEX\(i\)[\s\S]*?#else\s*#define ROM_INDEX\(i\) \(i\)\s*#endif',
+                     '#define ROM_INDEX(i) (i)', s, count=1)
+
+          fast_mem_read = """static INLINE unsigned char tlcsMemReadB(unsigned int addr)
+          {
+             addr &= 0x00FFFFFFu;
+
+             if (__builtin_expect(currentCommand == COMMAND_INFO_READ, 0))
+                return flashReadInfo(addr);
+
+             if (addr >= 0x00004000u && addr < 0x00018000u)
+             {
+                if (__builtin_expect((addr & 0xFFFFFC00u) == 0x6C00u, 0))
+                {
+                   switch (addr)
+                   {
+                      case 0x6DA2: return 0x80;
+                      case 0x6F80: return 0xFF;
+                      case 0x6F81: return 0x03;
+                      case 0x6F85: return 0x00;
+                      case 0x6F82: return ngpInputState;
+                      default: break;
+                   }
+                }
+                return mainram[addr - 0x00004000u];
+             }
+             if (addr >= 0x00200000u)
+             {
+                if (addr < 0x00400000u) return mainrom[addr - 0x00200000u];
+                if (addr < 0x00800000u) return 0xFF;
+                if (addr < 0x00A00000u) return mainrom[addr - 0x00600000u];
+                if (addr < 0x00FF0000u) return 0xFF;
+                return cpurom[addr - 0x00FF0000u];
+             }
+             if (addr < 0x000008A0u)
+             {
+                if (__builtin_expect(addr == 0xBCu, 0))
+                   ngpSoundExecute();
+                return cpuram[addr];
+             }
+             return 0xFF;
+          }
+
+          static INLINE unsigned short tlcsMemReadW(unsigned int addr)
+          {
+             addr &= 0x00FFFFFFu;
+             if (__builtin_expect(currentCommand != COMMAND_INFO_READ, 1))
+             {
+                if (addr >= 0x00004000u && addr < 0x00017FFFu && (addr & 0xFFFFFC00u) != 0x6C00u)
+                {
+                   const unsigned char *p = &mainram[addr - 0x00004000u];
+                   return (unsigned short)(p[0] | (p[1] << 8));
+                }
+                if (addr >= 0x00200000u && addr < 0x003FFFFFu)
+                {
+                   const unsigned char *p = &mainrom[addr - 0x00200000u];
+                   return (unsigned short)(p[0] | (p[1] << 8));
+                }
+             }
+             return (unsigned short)(tlcsMemReadB(addr) | (tlcsMemReadB(addr + 1u) << 8));
+          }
+
+          static INLINE unsigned int tlcsMemReadL(unsigned int addr)
+          {
+             unsigned char *gA = get_address(addr);
+             if (__builtin_expect(gA == 0, 0))
+                return 0;
+             if ((((uintptr_t)gA) & 3u) == 0)
+                return *(const unsigned int *)gA;
+             return (unsigned int)(gA[0] | (gA[1] << 8) | (gA[2] << 16) | ((unsigned int)gA[3] << 24));
+          }"""
+
+          s_new, n_sub = re.subn(
+              r'static INLINE unsigned char tlcsMemReadB\([\s\S]*?return i;\s*\}',
+              fast_mem_read, s, count=1
+          )
+          assert n_sub == 1, "Failed to patch tlcsMemReadB/W/L in race-memory.h"
+          with open(h_path, "w") as f: f.write(s_new)
+
+          # 2. Patch race-memory.c: PSRAM mainram/cpurom + fast internal-SRAM cpuram
           c_path = "main/race/race-memory.c"
           with open(c_path, "r") as f: s = f.read()
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
@@ -48,15 +127,29 @@ jobs:
           alloc_code = """
           extern unsigned char *mame4all_cz80_rom;
           extern unsigned char *mame4all_cz80_ram;
+          static unsigned char *s_cpuram_fast = NULL;
           if (!mainram) mainram = (unsigned char *)calloc(1, (64+32+128)*1024);
           if (!cpurom)  cpurom  = (unsigned char *)calloc(1, 256*1024);
+          if (!s_cpuram_fast) s_cpuram_fast = (unsigned char *)calloc(1, 0x8A0);
           mame4all_cz80_rom = mainram + 0x3000;
           mame4all_cz80_ram = mainram + 0x3000;
           """
           s = s.replace("void mem_init(void)\n{", "void mem_init(void)\n{\n" + alloc_code)
+          s = s.replace("cpuram = &mainram[128*1024];", "cpuram = s_cpuram_fast;\n\t\t\tmemset(cpuram, 0, 0x8A0);")
           with open(c_path, "w") as f: f.write(s)
 
-          # 2. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
+          # 3. Patch sound.c: fix 2x Z80 clock bug in ngpSoundExecute
+          sndc_path = "main/race/sound.c"
+          with open(sndc_path, "r") as f: s = f.read()
+          s_new, n_sub = re.subn(
+              r'int\s+toRun\s*=\s*sndCycles\s*/\s*2;\s*if\s*\(\s*ngpRunning\s*\)\s*Z80_Execute\s*\(\s*toRun\s*\);\s*sndCycles\s*-=\s*toRun;',
+              'int toRun = sndCycles >> 1;\n   if (toRun > 0) {\n      if (ngpRunning) {\n         int done = Z80_Execute(toRun);\n         sndCycles -= (done << 1);\n      } else {\n         sndCycles = 0;\n      }\n   }',
+              s, count=1
+          )
+          assert n_sub == 1, "Failed to patch ngpSoundExecute in sound.c"
+          with open(sndc_path, "w") as f: f.write(s_new)
+
+          # 4. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern size_t g_mainrom_capacity;\n' + s
@@ -79,7 +172,7 @@ jobs:
           s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
           with open(rmain, "w") as f: f.write(s)
 
-          # 3. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
+          # 5. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -116,7 +209,7 @@ jobs:
                      s, count=1)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 4. Patch graphics.h & graphics.c:
+          # 6. Patch graphics.h & graphics.c:
           #    - dynamic totalpalette
           #    - pre-swap RGB565 in palette_init16
           #    - latch skipRender at scanlineY==0
@@ -140,7 +233,7 @@ jobs:
                      s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 5. Patch tlcs900h.c: replace ldiv() cross-file calls with inline / and %
+          # 7. Patch tlcs900h.c: replace ldiv() cross-file calls with inline / and %
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -150,7 +243,7 @@ jobs:
           s = s.replace("res.quot", "q").replace("res.rem", "r")
           with open(tlcs_path, "w") as f: f.write(s)
 
-          # 6. Route sprintf/snprintf in libretro.c
+          # 8. Route sprintf/snprintf in libretro.c
           lr_path = "main/race/libretro/libretro.c"
           with open(lr_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
@@ -158,7 +251,7 @@ jobs:
           s = s.replace("snprintf(content_path,", "vmupro_snprintf(content_path,")
           with open(lr_path, "w") as f: f.write(s)
 
-          # 7. Patch cz80_support.c pointers
+          # 9. Patch cz80_support.c pointers
           cz_path = "main/race/cz80_support.c"
           with open(cz_path, "r") as f: s = f.read()
           s = s.replace("unsigned char *mame4all_cz80_rom = &mainram[0x3000];", "unsigned char *mame4all_cz80_rom = NULL;")
