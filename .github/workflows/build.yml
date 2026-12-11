@@ -28,7 +28,7 @@ jobs:
           python3 - << 'PYEOF'
           import re
 
-          # 1. Patch race-memory.h: remove ROM_INDEX asm barrier & optimize get_address + tlcsMemRead/Write
+          # 1. Patch race-memory.h
           h_path = "main/race/race-memory.h"
           with open(h_path, "r") as f: s = f.read()
           s = s.replace("extern unsigned char mainram[];", "extern unsigned char *mainram;")
@@ -210,7 +210,7 @@ jobs:
           assert n_mw == 1, "Failed to patch tlcsMemWriteB in race-memory.h"
           with open(h_path, "w") as f: f.write(s)
 
-          # 2. Patch race-memory.c: PSRAM mainram/cpurom + fast internal-SRAM cpuram
+          # 2. Patch race-memory.c
           c_path = "main/race/race-memory.c"
           with open(c_path, "r") as f: s = f.read()
           s = re.sub(r'unsigned char\s+__attribute__\s*\(\(__aligned__\(4\)\)\)\s*mainram\[[^\]]+\];', 'unsigned char *mainram = NULL;', s)
@@ -234,14 +234,18 @@ jobs:
           s = s.replace("cpuram = &mainram[128*1024];", "cpuram = s_cpuram_fast;\n\t\t\tmemset(cpuram, 0, 0x8A0);")
           with open(c_path, "w") as f: f.write(s)
 
-          # 3. Patch state.c: save & restore cpuram from fast s_cpuram_fast instead of &mainram[0x20000]
+          # 3. Patch state.c: save/restore cpuram & restore ngpRunning + reset DAC ring
           st_path = "main/race/state.c"
           with open(st_path, "r") as f: s = f.read()
           assert "&mainram[0x20000]" in s, "Expected &mainram[0x20000] in state.c"
           s = s.replace("&mainram[0x20000]", "cpuram")
+          s = s.replace(
+              "  tlcs_reinit();",
+              "  {\n    extern unsigned int ngpRunning;\n    extern int dacLBufferRead, dacLBufferWrite, dacLBufferCount;\n    ngpRunning = (cpuram[0xB8] == 0x55) ? 1u : 0u;\n    dacLBufferRead = dacLBufferWrite = dacLBufferCount = 0;\n  }\n  tlcs_reinit();"
+          )
           with open(st_path, "w") as f: f.write(s)
 
-          # 4. Patch sound.c: fix 2x Z80 clock bug in ngpSoundExecute
+          # 4. Patch sound.c: fix 2x Z80 clock bug
           sndc_path = "main/race/sound.c"
           with open(sndc_path, "r") as f: s = f.read()
           s_new, n_sub = re.subn(
@@ -252,7 +256,7 @@ jobs:
           assert n_sub == 1, "Failed to patch ngpSoundExecute in sound.c"
           with open(sndc_path, "w") as f: f.write(s_new)
 
-          # 5. Patch main/race/main.c: NEVER wipe mainrom if romData is already in mainrom!
+          # 5. Patch main/race/main.c
           rmain = "main/race/main.c"
           with open(rmain, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\nextern size_t g_mainrom_capacity;\n' + s
@@ -312,7 +316,7 @@ jobs:
                      s, count=1)
           with open(snd_path, "w") as f: f.write(s)
 
-          # 7. Patch graphics.h & graphics.c:
+          # 7. Patch graphics.h & graphics.c
           gh_path = "main/race/graphics.h"
           with open(gh_path, "r") as f: s = f.read()
           s = re.sub(r'extern\s+int\s+totalpalette\[[^\]]+\];', 'extern int *totalpalette;', s)
@@ -333,7 +337,7 @@ jobs:
                      s, count=1)
           with open(gc_path, "w") as f: f.write(s)
 
-          # 8. Patch tlcs900h.c: inline tlcs_step, replace ldiv(), direct mainram[0x4000] check
+          # 8. Patch tlcs900h.c
           tlcs_path = "main/race/tlcs900h.c"
           with open(tlcs_path, "r") as f: s = f.read()
           s = '#include "vmupro_sdk.h"\n' + s
