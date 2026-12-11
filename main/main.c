@@ -10,7 +10,11 @@
 #include "libretro.h"
 #include <streams/file_stream.h>
 
-#define ROM_DIR "/sdcard/roms/ngpc"
+#define ROM_DIR     "/sdcard/roms/ngpc"
+#define STATE_DIR   "/sdcard/roms/ngpc/states"
+#define CFG_PATH    "/sdcard/roms/ngpc/ngpc.cfg"
+#define LAST_PATH   "/sdcard/roms/ngpc/states/last.txt"
+#define CFG_MAGIC   0x4E475031u
 
 extern unsigned char *mainram;
 extern unsigned char *mainrom;
@@ -26,12 +30,26 @@ size_t g_mainrom_capacity = 0;
 static uint16_t s_screen_pixels[160 * 152] __attribute__((aligned(4)));
 static uint16_t s_dac_buf[8192] __attribute__((aligned(4)));
 
+typedef struct {
+    uint32_t magic;
+    int scale_mode;
+    int lcd_filter;
+    int frameskip_mode;
+    uint8_t volume;
+    uint8_t show_fps;
+} ngpc_cfg_t;
+
 static bool g_running = true;
 static bool g_reload_rom = false;
+static bool g_quick_resume_pending = false;
+static char g_quick_resume_rom[256] = {0};
+static char g_cur_rom_path[256] = {0};
+
 static int  g_scale_mode = 0;     /* 0=1.5X, 1=1:1, 2=2X Crop */
 static int  g_lcd_filter = 0;     /* 0=OFF, 1=Scanlines, 2=LCD Grid */
 static bool g_show_fps = false;
 static uint8_t g_volume = 80;
+static bool g_cfg_loaded = false;
 static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
@@ -236,6 +254,125 @@ int filestream_eof(RFILE *stream) {
     return (ftell(stream->fp) >= filestream_get_size(stream)) ? 1 : 0;
 }
 
+/* Settings & Save State Helpers */
+static void load_settings(void) {
+    FILE *fp = fopen(CFG_PATH, "rb");
+    if (!fp) return;
+    ngpc_cfg_t cfg;
+    size_t rd = fread(&cfg, 1, sizeof(cfg), fp);
+    fclose(fp);
+    if (rd == sizeof(cfg) && cfg.magic == CFG_MAGIC) {
+        if (cfg.scale_mode >= 0 && cfg.scale_mode <= 2) g_scale_mode = cfg.scale_mode;
+        if (cfg.lcd_filter >= 0 && cfg.lcd_filter <= 2) g_lcd_filter = cfg.lcd_filter;
+        if (cfg.frameskip_mode >= 0 && cfg.frameskip_mode <= 3) g_frameskip_mode = cfg.frameskip_mode;
+        if (cfg.volume <= 100) g_volume = cfg.volume;
+        g_show_fps = (cfg.show_fps != 0);
+        g_cfg_loaded = true;
+    }
+}
+
+static bool save_settings(void) {
+    ngpc_cfg_t cfg = {
+        .magic = CFG_MAGIC,
+        .scale_mode = g_scale_mode,
+        .lcd_filter = g_lcd_filter,
+        .frameskip_mode = g_frameskip_mode,
+        .volume = g_volume,
+        .show_fps = g_show_fps ? 1 : 0
+    };
+    FILE *fp = fopen(CFG_PATH, "wb");
+    if (!fp) return false;
+    size_t wr = fwrite(&cfg, 1, sizeof(cfg), fp);
+    fclose(fp);
+    return (wr == sizeof(cfg));
+}
+
+static void restore_default_settings(void) {
+    g_scale_mode = 0;
+    g_lcd_filter = 0;
+    g_frameskip_mode = 1;
+    g_show_fps = false;
+    g_volume = 80;
+    g_vars_dirty = true;
+    vmupro_set_global_volume(g_volume);
+    save_settings();
+}
+
+static void build_state_path(const char *rom_path, char *out, size_t out_sz) {
+    const char *base = rom_path;
+    for (const char *p = rom_path; *p; p++) {
+        if (*p == '/') base = p + 1;
+    }
+    vmupro_snprintf(out, out_sz, "%s/%s.sta", STATE_DIR, base);
+}
+
+static bool save_state_for_rom(const char *rom_path) {
+    if (!vmupro_folder_exists(STATE_DIR)) vmupro_create_folder(STATE_DIR);
+    size_t sz = retro_serialize_size();
+    if (sz == 0) return false;
+    void *buf = race_malloc(sz);
+    if (!buf) return false;
+
+    bool ok = retro_serialize(buf, sz);
+    if (ok) {
+        char st_path[300];
+        build_state_path(rom_path, st_path, sizeof(st_path));
+        FILE *fp = fopen(st_path, "wb");
+        if (fp) {
+            ok = (fwrite(buf, 1, sz, fp) == sz);
+            fclose(fp);
+        } else {
+            ok = false;
+        }
+    }
+    race_free(buf);
+
+    if (ok) {
+        FILE *lfp = fopen(LAST_PATH, "wb");
+        if (lfp) {
+            size_t len = strlen(rom_path);
+            fwrite(rom_path, 1, len, lfp);
+            fclose(lfp);
+        }
+    }
+    return ok;
+}
+
+static bool load_state_for_rom(const char *rom_path) {
+    char st_path[300];
+    build_state_path(rom_path, st_path, sizeof(st_path));
+    FILE *fp = fopen(st_path, "rb");
+    if (!fp) return false;
+
+    size_t sz = retro_serialize_size();
+    if (sz == 0) { fclose(fp); return false; }
+    void *buf = race_malloc(sz);
+    if (!buf) { fclose(fp); return false; }
+
+    size_t rd = fread(buf, 1, sz, fp);
+    fclose(fp);
+
+    bool ok = false;
+    if (rd == sz) {
+        ok = retro_unserialize(buf, sz);
+    }
+    race_free(buf);
+    return ok;
+}
+
+static bool read_last_state_rom(char *out, size_t out_sz) {
+    FILE *fp = fopen(LAST_PATH, "rb");
+    if (!fp) return false;
+    size_t rd = fread(out, 1, out_sz - 1, fp);
+    fclose(fp);
+    if (rd == 0) return false;
+    out[rd] = '\0';
+    while (rd > 0 && (out[rd - 1] == '\n' || out[rd - 1] == '\r')) {
+        out[--rd] = '\0';
+    }
+    return (rd > 0);
+}
+
 /* Libretro Callbacks */
 static bool env_cb(unsigned cmd, void *data) {
     switch (cmd) {
@@ -309,7 +446,7 @@ static bool env_cb(unsigned cmd, void *data) {
     }
 }
 
-/* 50% dim for Big-Endian RGB565 (1 or 2 pixels in 32-bit register) */
+/* 50% dim for Big-Endian RGB565 */
 static inline uint16_t dim50_be16(uint16_t v) {
     return (uint16_t)(((v >> 1) & 0x6F7Bu) | ((v & 1u) << 15));
 }
@@ -340,7 +477,6 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
     uint32_t line_buf_dim[120];
 
     if (g_scale_mode == 1 || width != 160 || height != 152) {
-        /* 1:1 Native centered */
         int sx = (240 - (int)width) / 2;
         int sy = (240 - (int)height) / 2;
         if (sx < 0) sx = 0;
@@ -362,13 +498,12 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
             }
         }
     } else if (g_scale_mode == 2) {
-        /* 2X Integer Scale Cropped: center 120x120 (x=20..139, y=16..135) -> 240x240 */
+        /* 2X Integer Scale Cropped: center 120x120 -> 240x240 */
         for (int y = 0; y < 120; y++) {
-            const uint32_t *s32 = (const uint32_t *)(src_bytes + (size_t)(y + 16) * pitch) + 10; /* +20 px */
+            const uint32_t *s32 = (const uint32_t *)(src_bytes + (size_t)(y + 16) * pitch) + 10;
             uint32_t *lb = line_buf;
 
             if (g_lcd_filter == 2) {
-                /* LCD Grid: brighten left half of 2x pixel, dim right half */
                 for (int i = 0; i < 60; i++) {
                     uint32_t ab = s32[i];
                     uint32_t p0 = ab & 0xFFFFu;
@@ -397,7 +532,6 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
                 if (g_lcd_filter == 0) {
                     memcpy(d + 240, line_buf, 480);
                 }
-                /* g_lcd_filter == 1 (Scanlines): leave d+240 black for crisp scanlines & 50% less PSRAM write! */
             }
         }
     } else {
@@ -466,7 +600,6 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
                         for (int k = 0; k < 120; k++) line_buf_dim[k] = dim50_be32(line_buf[k]);
                         memcpy(dst_fb + y2 * 240, line_buf_dim, 480);
                     }
-                    /* g_lcd_filter == 1 (Scanlines): leave y2 black */
                 }
             }
         }
@@ -618,25 +751,30 @@ static void fb_draw_text5x7(uint16_t *fb, int x, int y, const char *str, uint16_
     }
 }
 
+static void fb_draw_text5x7_centered(uint16_t *fb, int box_x, int box_w, int y,
+                                     const char *str, uint16_t col, int scale) {
+    int len = (int)strlen(str);
+    if (len <= 0) return;
+    int text_w = len * (6 * scale) - scale;
+    int x = box_x + (box_w - text_w) / 2;
+    fb_draw_text5x7(fb, x, y, str, col, scale);
+}
+
 static void fb_draw_pocket_card(uint16_t *fb, int x, int y, int w, int h,
                                 uint16_t fill, uint16_t border, uint16_t screw_col) {
-    /* Rounded corners (cut 2px corner) */
     fb_fill_rect(fb, x + 2, y + 1, w - 4, h - 2, fill);
     fb_fill_rect(fb, x + 1, y + 2, w - 2, h - 4, fill);
 
-    /* Top & bottom borders */
     fb_fill_rect(fb, x + 2, y, w - 4, 2, border);
     fb_fill_rect(fb, x + 2, y + h - 2, w - 4, 2, border);
-    /* Left & right borders */
     fb_fill_rect(fb, x, y + 2, 2, h - 4, border);
     fb_fill_rect(fb, x + w - 2, y + 2, 2, h - 4, border);
-    /* Corner bevel pixels */
+
     fb_put_px(fb, x + 1, y + 1, border);
     fb_put_px(fb, x + w - 2, y + 1, border);
     fb_put_px(fb, x + 1, y + h - 2, border);
     fb_put_px(fb, x + w - 2, y + h - 2, border);
 
-    /* Little corner screw accents (top-left & top-right) */
     fb_fill_rect(fb, x + 5, y + 4, 3, 3, border);
     fb_put_px(fb, x + 6, y + 5, screw_col);
     fb_fill_rect(fb, x + w - 8, y + 4, 3, 3, border);
@@ -658,7 +796,6 @@ static void draw_pocket_background(uint16_t *fb) {
     uint16_t bg_grid  = rgb_to_be565(56, 186, 192);
     uint16_t bg_motif = rgb_to_be565(32, 128, 134);
 
-    /* Subtle repeating NGPC-style palm/clover dot motif with LCD grid lines */
     static const uint8_t motif[8] = {
         0b01100100,
         0b10011010,
@@ -687,20 +824,19 @@ static void draw_pocket_background(uint16_t *fb) {
     }
 }
 
-static void run_sleep_mode(void) {
+static void format_uptime_clock(char *out, size_t out_sz) {
+    uint64_t up_sec = vmupro_get_time_us() / 1000000ULL;
+    unsigned tot_min = (unsigned)((up_sec / 60ULL) % (24ULL * 60ULL));
+    unsigned hr24 = tot_min / 60u;
+    unsigned mn   = tot_min % 60u;
+    bool is_pm = (hr24 >= 12u);
+    unsigned hr12 = hr24 % 12u;
+    if (hr12 == 0u) hr12 = 12u;
+    vmupro_snprintf(out, out_sz, "%u:%02u %s", hr12, mn, is_pm ? "PM" : "AM");
+}
+
+static void run_sleep_standby(void) {
     vmupro_audio_clear_ring_buffer();
-    for (int i = 0; i < 2; i++) {
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_push_double_buffer_frame();
-    }
-
-    uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
-    if (fb) {
-        fb_draw_text5x7(fb, 66, 114, "SLEEP MODE", rgb_to_be565(120, 120, 120), 2);
-        vmupro_push_double_buffer_frame();
-    }
-    vmupro_sleep_ms(500);
-
     for (int i = 0; i < 2; i++) {
         vmupro_display_clear(VMUPRO_COLOR_BLACK);
         vmupro_push_double_buffer_frame();
@@ -729,32 +865,48 @@ static void run_sleep_mode(void) {
 
 static void run_pause_menu(void) {
     const int NUM_ITEMS = 8;
+    int page = 0; /* 0 = Main Pocket Menu, 1 = Settings */
     int sel = 0;
     bool in_menu = true;
+    char status_msg[20] = "";
+    uint64_t status_until_us = 0;
 
     const char *scale_names[3]  = { "1.5X FULL", "1:1 NATIV", "2X CROP" };
     const char *filter_names[3] = { "OFF", "SCANLINE", "LCD GRID" };
     const char *skip_names[4]   = { "AUTO", "30FPS", "20FPS", "OFF" };
 
-    const uint16_t col_navy   = rgb_to_be565(24, 36, 136);
-    const uint16_t col_white  = rgb_to_be565(250, 250, 252);
-    const uint16_t col_yellow = rgb_to_be565(248, 228, 48);
-    const uint16_t col_pink   = rgb_to_be565(248, 168, 176);
-    const uint16_t col_red    = rgb_to_be565(192, 40, 40);
-    const uint16_t col_blue   = rgb_to_be565(32, 112, 248);
-    const uint16_t col_black  = rgb_to_be565(0, 0, 0);
+    const uint16_t col_navy     = rgb_to_be565(24, 36, 136);
+    const uint16_t col_white    = rgb_to_be565(250, 250, 252);
+    const uint16_t col_yellow   = rgb_to_be565(248, 228, 48);
+    const uint16_t col_pink     = rgb_to_be565(248, 168, 176);
+    const uint16_t col_red      = rgb_to_be565(192, 40, 40);
+    const uint16_t col_blue     = rgb_to_be565(32, 112, 248);
+    const uint16_t col_black    = rgb_to_be565(0, 0, 0);
+    const uint16_t col_seg_dim  = rgb_to_be565(196, 206, 224);
+    const uint16_t col_seg_dimp = rgb_to_be565(224, 132, 140);
 
     vmupro_audio_clear_ring_buffer();
     g_volume = vmupro_get_global_volume();
 
     while (in_menu) {
+        uint64_t now_us = vmupro_get_time_us();
+        if (status_until_us > 0 && now_us > status_until_us) {
+            status_msg[0] = '\0';
+            status_until_us = 0;
+        }
+
+        char time_str[16];
+        format_uptime_clock(time_str, sizeof(time_str));
+
         uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
         if (fb) {
             draw_pocket_background(fb);
 
-            /* Top yellow banner: POCKET MENU */
+            /* Top yellow banner centered */
             fb_draw_pocket_card(fb, 16, 6, 208, 24, col_yellow, col_navy, col_white);
-            fb_draw_text5x7(fb, 54, 11, "POCKET MENU", col_navy, 2);
+            fb_draw_text5x7_centered(fb, 16, 208, 11,
+                                     (page == 0) ? "POCKET MENU" : "SETTINGS",
+                                     col_navy, 2);
 
             /* 2x4 Card Grid */
             for (int i = 0; i < NUM_ITEMS; i++) {
@@ -773,73 +925,99 @@ static void run_pause_menu(void) {
                     fb_draw_pointer_tri(fb, cx - 10, cy + 10, col_blue, col_black);
                 }
 
-                char l1[16] = {0};
-                char l2[16] = {0};
-                switch (i) {
-                    case 0:
-                        vmupro_snprintf(l1, sizeof(l1), "RESUME");
-                        break;
-                    case 1:
-                        vmupro_snprintf(l1, sizeof(l1), "SCALE");
-                        vmupro_snprintf(l2, sizeof(l2), "%s", scale_names[g_scale_mode]);
-                        break;
-                    case 2:
-                        vmupro_snprintf(l1, sizeof(l1), "FILTER");
-                        vmupro_snprintf(l2, sizeof(l2), "%s", filter_names[g_lcd_filter]);
-                        break;
-                    case 3:
-                        vmupro_snprintf(l1, sizeof(l1), "FRAMESKIP");
-                        vmupro_snprintf(l2, sizeof(l2), "%s", skip_names[g_frameskip_mode]);
-                        break;
-                    case 4:
-                        vmupro_snprintf(l1, sizeof(l1), "VOLUME");
-                        vmupro_snprintf(l2, sizeof(l2), "%u%%", (unsigned)g_volume);
-                        break;
-                    case 5:
-                        vmupro_snprintf(l1, sizeof(l1), "SLEEP");
-                        break;
-                    case 6:
-                        vmupro_snprintf(l1, sizeof(l1), "LOAD ROM");
-                        break;
-                    case 7:
-                        vmupro_snprintf(l1, sizeof(l1), "EXIT OS");
-                        break;
-                }
-
-                if (l2[0]) {
-                    fb_draw_text5x7(fb, cx + 10, cy + 7,  l1, text_col, 1);
-                    fb_draw_text5x7(fb, cx + 10, cy + 18, l2, text_col, 1);
+                if (page == 0) {
+                    char l1[16] = {0};
+                    char l2[16] = {0};
+                    switch (i) {
+                        case 0: vmupro_snprintf(l1, sizeof(l1), "RESUME"); break;
+                        case 1: vmupro_snprintf(l1, sizeof(l1), "SAVE STATE"); break;
+                        case 2: vmupro_snprintf(l1, sizeof(l1), "LOAD STATE"); break;
+                        case 3:
+                            vmupro_snprintf(l1, sizeof(l1), "QUICK");
+                            vmupro_snprintf(l2, sizeof(l2), "RESUME");
+                            break;
+                        case 4: vmupro_snprintf(l1, sizeof(l1), "SETTINGS"); break;
+                        case 5:
+                            vmupro_snprintf(l1, sizeof(l1), "%s", time_str);
+                            vmupro_snprintf(l2, sizeof(l2), "CUR TIME");
+                            break;
+                        case 6: vmupro_snprintf(l1, sizeof(l1), "LOAD ROM"); break;
+                        case 7: vmupro_snprintf(l1, sizeof(l1), "EXIT OS"); break;
+                    }
+                    if (l2[0]) {
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 7,  l1, text_col, 1);
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 18, l2, text_col, 1);
+                    } else {
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 12, l1, text_col, 1);
+                    }
                 } else {
-                    fb_draw_text5x7(fb, cx + 12, cy + 12, l1, text_col, 1);
+                    if (i == 3) {
+                        /* VOLUME with 10-segment indicator inside box boundary */
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 6, "VOLUME", text_col, 1);
+                        int filled_segs = (g_volume + 5) / 10;
+                        if (filled_segs > 10) filled_segs = 10;
+                        int seg_x0 = cx + 11; /* 10*6 + 9*2 = 78px -> centered in 100px */
+                        uint16_t empty_col = active ? col_seg_dimp : col_seg_dim;
+                        for (int s = 0; s < 10; s++) {
+                            uint16_t sc = (s < filled_segs) ? text_col : empty_col;
+                            fb_fill_rect(fb, seg_x0 + s * 8, cy + 17, 6, 8, sc);
+                        }
+                    } else {
+                        char l1[16] = {0};
+                        char l2[16] = {0};
+                        switch (i) {
+                            case 0:
+                                vmupro_snprintf(l1, sizeof(l1), "SCALE");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", scale_names[g_scale_mode]);
+                                break;
+                            case 1:
+                                vmupro_snprintf(l1, sizeof(l1), "FILTER");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", filter_names[g_lcd_filter]);
+                                break;
+                            case 2:
+                                vmupro_snprintf(l1, sizeof(l1), "FRAMESKIP");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", skip_names[g_frameskip_mode]);
+                                break;
+                            case 4:
+                                vmupro_snprintf(l1, sizeof(l1), "FPS HUD");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", g_show_fps ? "ON" : "OFF");
+                                break;
+                            case 5:
+                                vmupro_snprintf(l1, sizeof(l1), "SAVE CFG");
+                                break;
+                            case 6:
+                                vmupro_snprintf(l1, sizeof(l1), "DEFAULTS");
+                                break;
+                            case 7:
+                                vmupro_snprintf(l1, sizeof(l1), "BACK");
+                                break;
+                        }
+                        if (l2[0]) {
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 7,  l1, text_col, 1);
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 18, l2, text_col, 1);
+                        } else {
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 12, l1, text_col, 1);
+                        }
+                    }
                 }
             }
 
-            /* Bottom-left yellow SELECT / FPS status bar */
+            /* Bottom-left yellow SELECT / Status box (centered) */
             fb_fill_rect(fb, 10, 198, 104, 32, col_yellow);
-            if (g_show_fps) {
-                fb_draw_text5x7(fb, 14, 202, g_fps_str, col_red, 1);
-                fb_draw_text5x7(fb, 14, 214, "MODE:FPS HUD", col_navy, 1);
+            if (status_msg[0]) {
+                fb_draw_text5x7_centered(fb, 10, 104, 210, status_msg, col_red, 1);
+            } else if (g_show_fps) {
+                fb_draw_text5x7_centered(fb, 10, 104, 203, g_fps_str, col_red, 1);
+                fb_draw_text5x7_centered(fb, 10, 104, 216, "A:OK  B:BACK", col_navy, 1);
             } else {
-                fb_draw_text5x7(fb, 16, 203, "SELECT", col_red, 1);
-                fb_draw_text5x7(fb, 16, 216, "A:OK  B:BACK", col_navy, 1);
+                fb_draw_text5x7_centered(fb, 10, 104, 203, "SELECT", col_red, 1);
+                fb_draw_text5x7_centered(fb, 10, 104, 216, "A:OK  B:BACK", col_navy, 1);
             }
 
-            /* Bottom-right yellow CURRENT TIME box */
-            uint64_t up_sec = vmupro_get_time_us() / 1000000ULL;
-            unsigned tot_min = (unsigned)((up_sec / 60ULL) % (24ULL * 60ULL));
-            unsigned hr24 = tot_min / 60u;
-            unsigned mn   = tot_min % 60u;
-            bool is_pm = (hr24 >= 12u);
-            unsigned hr12 = hr24 % 12u;
-            if (hr12 == 0u) hr12 = 12u;
-            char time_str[16];
-            vmupro_snprintf(time_str, sizeof(time_str), "%u:%02u %s",
-                             hr12, mn, is_pm ? "PM" : "AM");
-
+            /* Bottom-right yellow box: Time on top, CURRENT TIME underneath */
             fb_fill_rect(fb, 120, 184, 110, 46, col_yellow);
-            fb_draw_text5x7(fb, 126, 188, "CURRENT", col_navy, 1);
-            fb_draw_text5x7(fb, 126, 199, "TIME", col_navy, 1);
-            fb_draw_text5x7(fb, 134, 214, time_str, col_navy, 1);
+            fb_draw_text5x7_centered(fb, 120, 110, 193, time_str, col_navy, 2);
+            fb_draw_text5x7_centered(fb, 120, 110, 216, "CURRENT TIME", col_navy, 1);
         }
 
         vmupro_push_double_buffer_frame();
@@ -851,42 +1029,113 @@ static void run_pause_menu(void) {
             sel = (sel + NUM_ITEMS - 2) % NUM_ITEMS;
         } else if (vmupro_btn_pressed(DPad_Down)) {
             sel = (sel + 2) % NUM_ITEMS;
-        } else if (vmupro_btn_pressed(Btn_Mode)) {
-            g_show_fps = !g_show_fps;
-        } else if (vmupro_btn_pressed(Btn_B) || vmupro_btn_pressed(Btn_Bottom)) {
+        } else if (vmupro_btn_pressed(Btn_Bottom)) {
             in_menu = false;
+        } else if (vmupro_btn_pressed(Btn_B)) {
+            if (page == 1) {
+                page = 0;
+                sel = 4;
+            } else {
+                in_menu = false;
+            }
         } else if (vmupro_btn_pressed(Btn_A)) {
-            switch (sel) {
-                case 0:
-                    in_menu = false;
-                    break;
-                case 1:
-                    g_scale_mode = (g_scale_mode + 1) % 3;
-                    break;
-                case 2:
-                    g_lcd_filter = (g_lcd_filter + 1) % 3;
-                    break;
-                case 3:
-                    g_frameskip_mode = (g_frameskip_mode + 1) % 4;
-                    g_vars_dirty = true;
-                    break;
-                case 4:
-                    g_volume = (uint8_t)((g_volume + 10) % 110);
-                    vmupro_set_global_volume(g_volume);
-                    break;
-                case 5:
-                    run_sleep_mode();
-                    break;
-                case 6:
-                    g_reload_rom = true;
-                    g_running = false;
-                    in_menu = false;
-                    break;
-                case 7:
-                    g_reload_rom = false;
-                    g_running = false;
-                    in_menu = false;
-                    break;
+            if (page == 0) {
+                switch (sel) {
+                    case 0: /* RESUME */
+                        in_menu = false;
+                        break;
+                    case 1: /* SAVE STATE */
+                        if (save_state_for_rom(g_cur_rom_path)) {
+                            vmupro_snprintf(status_msg, sizeof(status_msg), "STATE SAVED!");
+                        } else {
+                            vmupro_snprintf(status_msg, sizeof(status_msg), "SAVE FAILED");
+                        }
+                        status_until_us = now_us + 1500000ULL;
+                        break;
+                    case 2: /* LOAD STATE */
+                        if (load_state_for_rom(g_cur_rom_path)) {
+                            in_menu = false;
+                        } else {
+                            vmupro_snprintf(status_msg, sizeof(status_msg), "NO STATE FOUND");
+                            status_until_us = now_us + 1500000ULL;
+                        }
+                        break;
+                    case 3: { /* QUICK RESUME */
+                        char last_rom[256] = {0};
+                        if (read_last_state_rom(last_rom, sizeof(last_rom))) {
+                            if (strcmp(last_rom, g_cur_rom_path) == 0) {
+                                if (load_state_for_rom(g_cur_rom_path)) {
+                                    in_menu = false;
+                                } else {
+                                    vmupro_snprintf(status_msg, sizeof(status_msg), "NO STATE FOUND");
+                                    status_until_us = now_us + 1500000ULL;
+                                }
+                            } else {
+                                strncpy(g_quick_resume_rom, last_rom, sizeof(g_quick_resume_rom) - 1);
+                                g_quick_resume_rom[sizeof(g_quick_resume_rom) - 1] = '\0';
+                                g_quick_resume_pending = true;
+                                g_reload_rom = true;
+                                g_running = false;
+                                in_menu = false;
+                            }
+                        } else {
+                            vmupro_snprintf(status_msg, sizeof(status_msg), "NO LAST STATE");
+                            status_until_us = now_us + 1500000ULL;
+                        }
+                        break;
+                    }
+                    case 4: /* SETTINGS */
+                        page = 1;
+                        sel = 0;
+                        break;
+                    case 5: /* CUR TIME / Standby */
+                        run_sleep_standby();
+                        break;
+                    case 6: /* LOAD ROM */
+                        g_reload_rom = true;
+                        g_running = false;
+                        in_menu = false;
+                        break;
+                    case 7: /* EXIT OS */
+                        g_reload_rom = false;
+                        g_running = false;
+                        in_menu = false;
+                        break;
+                }
+            } else {
+                switch (sel) {
+                    case 0: /* SCALE */
+                        g_scale_mode = (g_scale_mode + 1) % 3;
+                        break;
+                    case 1: /* FILTER */
+                        g_lcd_filter = (g_lcd_filter + 1) % 3;
+                        break;
+                    case 2: /* FRAMESKIP */
+                        g_frameskip_mode = (g_frameskip_mode + 1) % 4;
+                        g_vars_dirty = true;
+                        break;
+                    case 3: /* VOLUME */
+                        g_volume = (uint8_t)((g_volume + 10) % 110);
+                        vmupro_set_global_volume(g_volume);
+                        break;
+                    case 4: /* FPS HUD */
+                        g_show_fps = !g_show_fps;
+                        break;
+                    case 5: /* SAVE CFG */
+                        if (save_settings()) vmupro_snprintf(status_msg, sizeof(status_msg), "CFG SAVED!");
+                        else vmupro_snprintf(status_msg, sizeof(status_msg), "CFG ERROR");
+                        status_until_us = now_us + 1500000ULL;
+                        break;
+                    case 6: /* DEFAULTS */
+                        restore_default_settings();
+                        vmupro_snprintf(status_msg, sizeof(status_msg), "DEFAULTS SET");
+                        status_until_us = now_us + 1500000ULL;
+                        break;
+                    case 7: /* BACK */
+                        page = 0;
+                        sel = 4;
+                        break;
+                }
             }
         }
         vmupro_sleep_ms(16);
@@ -907,6 +1156,8 @@ static void free_race_buffers(void) {
 
 void app_main(void) {
     if (!vmupro_folder_exists(ROM_DIR)) vmupro_create_folder(ROM_DIR);
+    if (!vmupro_folder_exists(STATE_DIR)) vmupro_create_folder(STATE_DIR);
+    load_settings();
 
     while (1) {
         g_running = true;
@@ -918,17 +1169,30 @@ void app_main(void) {
         g_vid_frames = 0;
         vmupro_snprintf(g_fps_str, sizeof(g_fps_str), "FPS:--.-");
 
-        vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
-        settings.title = "Select NGPC ROM";
-        settings.rootPath = ROM_DIR;
-        settings.filterExtension = ".ngc,.ngp,.ngpc,.npc";
-        settings.showFiles = true;
-        settings.showFolders = true;
-        vmupro_emubrowser_init(settings);
-
         char rom_path[256] = {0};
-        vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
-        if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) break;
+        bool auto_load_state = false;
+
+        if (g_quick_resume_pending && g_quick_resume_rom[0]) {
+            strncpy(rom_path, g_quick_resume_rom, sizeof(rom_path) - 1);
+            rom_path[sizeof(rom_path) - 1] = '\0';
+            g_quick_resume_pending = false;
+            g_quick_resume_rom[0] = '\0';
+            auto_load_state = true;
+        } else {
+            vmupro_emubrowser_settings_t settings = vmupro_emubrowser_defaults();
+            settings.title = "Select NGPC ROM";
+            settings.rootPath = ROM_DIR;
+            settings.filterExtension = ".ngc,.ngp,.ngpc,.npc";
+            settings.showFiles = true;
+            settings.showFolders = true;
+            vmupro_emubrowser_init(settings);
+
+            vmupro_emubrowser_error_t b_err = vmupro_emubrowser_render_contents(rom_path);
+            if (b_err != VMUPRO_EMUBROWSER_OK || !rom_path[0]) break;
+        }
+
+        strncpy(g_cur_rom_path, rom_path, sizeof(g_cur_rom_path) - 1);
+        g_cur_rom_path[sizeof(g_cur_rom_path) - 1] = '\0';
 
         vmupro_start_double_buffer_renderer();
 
@@ -1006,8 +1270,16 @@ void app_main(void) {
             continue;
         }
 
+        if (auto_load_state) {
+            load_state_for_rom(rom_path);
+        }
+
         vmupro_audio_start_listen_mode();
-        g_volume = vmupro_get_global_volume();
+        if (g_cfg_loaded) {
+            vmupro_set_global_volume(g_volume);
+        } else {
+            g_volume = vmupro_get_global_volume();
+        }
         g_clear_frames = 2;
 
         const uint64_t FRAME_US = 16667;
@@ -1046,6 +1318,11 @@ void app_main(void) {
             uint64_t t_emu0 = vmupro_get_time_us();
             retro_run();
             emu_total_accum += (vmupro_get_time_us() - t_emu0);
+
+            if (vmupro_btn_pressed(Btn_Power)) {
+                g_scale_mode = (g_scale_mode == 2) ? 0 : 2;
+                g_clear_frames = 2;
+            }
 
             if (vmupro_btn_pressed(Btn_Bottom)) {
                 run_pause_menu();
