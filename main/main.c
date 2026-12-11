@@ -28,9 +28,10 @@ static uint16_t s_dac_buf[8192] __attribute__((aligned(4)));
 
 static bool g_running = true;
 static bool g_reload_rom = false;
-static bool g_scale_1_5x = true;
+static int  g_scale_mode = 0;     /* 0=1.5X, 1=1:1, 2=2X Crop */
+static int  g_lcd_filter = 0;     /* 0=OFF, 1=Scanlines, 2=LCD Grid */
 static bool g_show_fps = false;
-static bool g_audio_enabled = true;
+static uint8_t g_volume = 80;
 static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
@@ -308,6 +309,20 @@ static bool env_cb(unsigned cmd, void *data) {
     }
 }
 
+/* 50% dim for Big-Endian RGB565 (1 or 2 pixels in 32-bit register) */
+static inline uint16_t dim50_be16(uint16_t v) {
+    return (uint16_t)(((v >> 1) & 0x6F7Bu) | ((v & 1u) << 15));
+}
+
+static inline uint32_t dim50_be32(uint32_t v) {
+    return ((v >> 1) & 0x6F7B6F7Bu) | ((v & 0x00010001u) << 15);
+}
+
+static inline uint16_t rgb_to_be565(uint8_t r, uint8_t g, uint8_t b) {
+    uint16_t le = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    return (uint16_t)((le >> 8) | (le << 8));
+}
+
 static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
     if (!data) return;
     uint64_t t0 = vmupro_get_time_us();
@@ -321,8 +336,11 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
     if (!dst_fb) return;
 
     const uint8_t *src_bytes = (const uint8_t *)data;
+    uint32_t line_buf[120];
+    uint32_t line_buf_dim[120];
 
-    if (!g_scale_1_5x || width != 160 || height != 152) {
+    if (g_scale_mode == 1 || width != 160 || height != 152) {
+        /* 1:1 Native centered */
         int sx = (240 - (int)width) / 2;
         int sy = (240 - (int)height) / 2;
         if (sx < 0) sx = 0;
@@ -332,29 +350,95 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
         size_t copy_bytes = cw * sizeof(uint16_t);
 
         for (unsigned y = 0; y < ch; y++) {
-            memcpy(dst_fb + (sy + y) * 240 + sx, src_bytes + y * pitch, copy_bytes);
+            const uint8_t *row = src_bytes + y * pitch;
+            uint16_t *d = dst_fb + (sy + y) * 240 + sx;
+            if (g_lcd_filter != 0 && (y & 1u) && (((uintptr_t)row & 3u) == 0) && (cw & 1u) == 0) {
+                const uint32_t *s32 = (const uint32_t *)row;
+                unsigned pairs = cw >> 1;
+                for (unsigned i = 0; i < pairs; i++) line_buf[i] = dim50_be32(s32[i]);
+                memcpy(d, line_buf, copy_bytes);
+            } else {
+                memcpy(d, row, copy_bytes);
+            }
+        }
+    } else if (g_scale_mode == 2) {
+        /* 2X Integer Scale Cropped: center 120x120 (x=20..139, y=16..135) -> 240x240 */
+        for (int y = 0; y < 120; y++) {
+            const uint32_t *s32 = (const uint32_t *)(src_bytes + (size_t)(y + 16) * pitch) + 10; /* +20 px */
+            uint32_t *lb = line_buf;
+
+            if (g_lcd_filter == 2) {
+                /* LCD Grid: brighten left half of 2x pixel, dim right half */
+                for (int i = 0; i < 60; i++) {
+                    uint32_t ab = s32[i];
+                    uint32_t p0 = ab & 0xFFFFu;
+                    uint32_t p1 = ab >> 16;
+                    uint32_t p0d = dim50_be16((uint16_t)p0);
+                    uint32_t p1d = dim50_be16((uint16_t)p1);
+                    lb[0] = p0 | (p0d << 16);
+                    lb[1] = p1 | (p1d << 16);
+                    lb += 2;
+                }
+                for (int k = 0; k < 120; k++) line_buf_dim[k] = dim50_be32(line_buf[k]);
+                uint16_t *d = dst_fb + (y * 2) * 240;
+                memcpy(d, line_buf, 480);
+                memcpy(d + 240, line_buf_dim, 480);
+            } else {
+                for (int i = 0; i < 60; i++) {
+                    uint32_t ab = s32[i];
+                    uint32_t p0 = ab & 0xFFFFu;
+                    uint32_t p1 = ab >> 16;
+                    lb[0] = p0 | (p0 << 16);
+                    lb[1] = p1 | (p1 << 16);
+                    lb += 2;
+                }
+                uint16_t *d = dst_fb + (y * 2) * 240;
+                memcpy(d, line_buf, 480);
+                if (g_lcd_filter == 0) {
+                    memcpy(d + 240, line_buf, 480);
+                }
+                /* g_lcd_filter == 1 (Scanlines): leave d+240 black for crisp scanlines & 50% less PSRAM write! */
+            }
         }
     } else {
+        /* 1.5X Full Width: 160x152 -> 240x228 centered at sy=6 */
         const int sy = 6;
-        uint32_t line_buf[120];
+        bool aligned = (((uintptr_t)src_bytes & 3u) == 0 && (pitch & 3u) == 0);
 
         for (int y = 0; y < 152; y++) {
             const uint8_t *row = src_bytes + (size_t)y * pitch;
 
-            if (((uintptr_t)row & 3u) == 0) {
+            if (aligned) {
                 const uint32_t *s32 = (const uint32_t *)row;
                 uint32_t *lb = line_buf;
-                for (int i = 0; i < 80; i += 2) {
-                    uint32_t ab = s32[i];
-                    uint32_t cd = s32[i + 1];
-                    uint32_t p0 = ab & 0xFFFFu;
-                    uint32_t p1 = ab >> 16;
-                    uint32_t p2 = cd & 0xFFFFu;
-                    uint32_t p3 = cd >> 16;
-                    lb[0] = p0 | (p0 << 16);
-                    lb[1] = p1 | (p2 << 16);
-                    lb[2] = p2 | (p3 << 16);
-                    lb += 3;
+                if (g_lcd_filter == 2) {
+                    for (int i = 0; i < 80; i += 2) {
+                        uint32_t ab = s32[i];
+                        uint32_t cd = s32[i + 1];
+                        uint32_t p0 = ab & 0xFFFFu;
+                        uint32_t p1 = ab >> 16;
+                        uint32_t p2 = cd & 0xFFFFu;
+                        uint32_t p3 = cd >> 16;
+                        uint32_t p0d = dim50_be16((uint16_t)p0);
+                        uint32_t p2d = dim50_be16((uint16_t)p2);
+                        lb[0] = p0 | (p0d << 16);
+                        lb[1] = p1 | (p2 << 16);
+                        lb[2] = p2d | (p3 << 16);
+                        lb += 3;
+                    }
+                } else {
+                    for (int i = 0; i < 80; i += 2) {
+                        uint32_t ab = s32[i];
+                        uint32_t cd = s32[i + 1];
+                        uint32_t p0 = ab & 0xFFFFu;
+                        uint32_t p1 = ab >> 16;
+                        uint32_t p2 = cd & 0xFFFFu;
+                        uint32_t p3 = cd >> 16;
+                        lb[0] = p0 | (p0 << 16);
+                        lb[1] = p1 | (p2 << 16);
+                        lb[2] = p2 | (p3 << 16);
+                        lb += 3;
+                    }
                 }
             } else {
                 const uint16_t *s = (const uint16_t *)row;
@@ -363,18 +447,26 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
                 for (int x = 0; x < 160; x += 2) {
                     uint16_t p0 = s[x];
                     uint16_t p1 = s[x + 1];
-                    lb16[dx] = p0; lb16[dx + 1] = p0; lb16[dx + 2] = p1;
+                    lb16[dx] = p0;
+                    lb16[dx + 1] = (g_lcd_filter == 2) ? dim50_be16(p0) : p0;
+                    lb16[dx + 2] = p1;
                     dx += 3;
                 }
             }
 
             int y1 = sy + ((y * 3) >> 1);
-            memcpy(dst_fb + y1 * 240, line_buf, 240 * sizeof(uint16_t));
+            memcpy(dst_fb + y1 * 240, line_buf, 480);
 
             if (y & 1) {
                 int y2 = y1 + 1;
                 if (y2 < 240) {
-                    memcpy(dst_fb + y2 * 240, line_buf, 240 * sizeof(uint16_t));
+                    if (g_lcd_filter == 0) {
+                        memcpy(dst_fb + y2 * 240, line_buf, 480);
+                    } else if (g_lcd_filter == 2) {
+                        for (int k = 0; k < 120; k++) line_buf_dim[k] = dim50_be32(line_buf[k]);
+                        memcpy(dst_fb + y2 * 240, line_buf_dim, 480);
+                    }
+                    /* g_lcd_filter == 1 (Scanlines): leave y2 black */
                 }
             }
         }
@@ -398,12 +490,12 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
 
 static void audio_sample_cb(int16_t left, int16_t right) {
     (void)right;
-    if (!g_audio_enabled) return;
+    if (g_volume == 0) return;
     vmupro_audio_add_stream_samples(&left, 1, VMUPRO_AUDIO_MONO, true);
 }
 
 static size_t audio_batch_cb(const int16_t *data, size_t frames) {
-    if (!g_audio_enabled || !data || frames == 0) return frames;
+    if (g_volume == 0 || !data || frames == 0) return frames;
     static int16_t mono_buf[1024];
     size_t remaining = frames;
     const int16_t *src = data;
@@ -452,65 +544,315 @@ void vmu_dbg_step(const char *msg) {
     vmupro_sleep_ms(50);
 }
 
+/* =========================================================================
+ * NGPC "POCKET MENU" UI & 5x7 Pixel Font
+ * ========================================================================= */
+
+typedef struct { char ch; uint8_t col[5]; } glyph5x7_t;
+static const glyph5x7_t k_font5x7[] = {
+    {' ', {0x00,0x00,0x00,0x00,0x00}},
+    {'0', {0x3E,0x51,0x49,0x45,0x3E}}, {'1', {0x00,0x42,0x7F,0x40,0x00}},
+    {'2', {0x42,0x61,0x51,0x49,0x46}}, {'3', {0x21,0x41,0x45,0x4B,0x31}},
+    {'4', {0x18,0x14,0x12,0x7F,0x10}}, {'5', {0x27,0x45,0x45,0x45,0x39}},
+    {'6', {0x3C,0x4A,0x49,0x49,0x30}}, {'7', {0x01,0x71,0x09,0x05,0x03}},
+    {'8', {0x36,0x49,0x49,0x49,0x36}}, {'9', {0x06,0x49,0x49,0x29,0x1E}},
+    {':', {0x00,0x36,0x36,0x00,0x00}}, {'.', {0x00,0x60,0x60,0x00,0x00}},
+    {'%', {0x23,0x13,0x08,0x64,0x62}}, {'/', {0x20,0x10,0x08,0x04,0x02}},
+    {'-', {0x08,0x08,0x08,0x08,0x08}}, {'+', {0x08,0x08,0x3E,0x08,0x08}},
+    {'!', {0x00,0x00,0x5F,0x00,0x00}},
+    {'A', {0x7E,0x11,0x11,0x11,0x7E}}, {'B', {0x7F,0x49,0x49,0x49,0x36}},
+    {'C', {0x3E,0x41,0x41,0x41,0x22}}, {'D', {0x7F,0x41,0x41,0x22,0x1C}},
+    {'E', {0x7F,0x49,0x49,0x49,0x41}}, {'F', {0x7F,0x09,0x09,0x09,0x01}},
+    {'G', {0x3E,0x41,0x49,0x49,0x7A}}, {'H', {0x7F,0x08,0x08,0x08,0x7F}},
+    {'I', {0x00,0x41,0x7F,0x41,0x00}}, {'J', {0x20,0x40,0x41,0x3F,0x01}},
+    {'K', {0x7F,0x08,0x14,0x22,0x41}}, {'L', {0x7F,0x40,0x40,0x40,0x40}},
+    {'M', {0x7F,0x02,0x0C,0x02,0x7F}}, {'N', {0x7F,0x04,0x08,0x10,0x7F}},
+    {'O', {0x3E,0x41,0x41,0x41,0x3E}}, {'P', {0x7F,0x09,0x09,0x09,0x06}},
+    {'Q', {0x3E,0x41,0x51,0x21,0x5E}}, {'R', {0x7F,0x09,0x19,0x29,0x46}},
+    {'S', {0x46,0x49,0x49,0x49,0x31}}, {'T', {0x01,0x01,0x7F,0x01,0x01}},
+    {'U', {0x3F,0x40,0x40,0x40,0x3F}}, {'V', {0x1F,0x20,0x40,0x20,0x1F}},
+    {'W', {0x3F,0x40,0x38,0x40,0x3F}}, {'X', {0x63,0x14,0x08,0x14,0x63}},
+    {'Y', {0x07,0x08,0x70,0x08,0x07}}, {'Z', {0x61,0x51,0x49,0x45,0x43}},
+};
+
+static const uint8_t *find_glyph(char c) {
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    for (size_t i = 0; i < sizeof(k_font5x7) / sizeof(k_font5x7[0]); i++) {
+        if (k_font5x7[i].ch == c) return k_font5x7[i].col;
+    }
+    return k_font5x7[0].col;
+}
+
+static void fb_put_px(uint16_t *fb, int x, int y, uint16_t col) {
+    if ((unsigned)x < 240u && (unsigned)y < 240u) fb[y * 240 + x] = col;
+}
+
+static void fb_fill_rect(uint16_t *fb, int x, int y, int w, int h, uint16_t col) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > 240) w = 240 - x;
+    if (y + h > 240) h = 240 - y;
+    for (int yy = y; yy < y + h; yy++) {
+        uint16_t *row = fb + yy * 240 + x;
+        for (int xx = 0; xx < w; xx++) row[xx] = col;
+    }
+}
+
+static void fb_draw_text5x7(uint16_t *fb, int x, int y, const char *str, uint16_t col, int scale) {
+    int cx = x;
+    while (*str) {
+        const uint8_t *g = find_glyph(*str++);
+        for (int c = 0; c < 5; c++) {
+            uint8_t bits = g[c];
+            for (int r = 0; r < 7; r++) {
+                if (bits & (1u << r)) {
+                    if (scale == 1) {
+                        fb_put_px(fb, cx + c, y + r, col);
+                    } else {
+                        fb_fill_rect(fb, cx + c * scale, y + r * scale, scale, scale, col);
+                    }
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+}
+
+static void fb_draw_pocket_card(uint16_t *fb, int x, int y, int w, int h,
+                                uint16_t fill, uint16_t border, uint16_t screw_col) {
+    /* Rounded corners (cut 2px corner) */
+    fb_fill_rect(fb, x + 2, y + 1, w - 4, h - 2, fill);
+    fb_fill_rect(fb, x + 1, y + 2, w - 2, h - 4, fill);
+
+    /* Top & bottom borders */
+    fb_fill_rect(fb, x + 2, y, w - 4, 2, border);
+    fb_fill_rect(fb, x + 2, y + h - 2, w - 4, 2, border);
+    /* Left & right borders */
+    fb_fill_rect(fb, x, y + 2, 2, h - 4, border);
+    fb_fill_rect(fb, x + w - 2, y + 2, 2, h - 4, border);
+    /* Corner bevel pixels */
+    fb_put_px(fb, x + 1, y + 1, border);
+    fb_put_px(fb, x + w - 2, y + 1, border);
+    fb_put_px(fb, x + 1, y + h - 2, border);
+    fb_put_px(fb, x + w - 2, y + h - 2, border);
+
+    /* Little corner screw accents (top-left & top-right) */
+    fb_fill_rect(fb, x + 5, y + 4, 3, 3, border);
+    fb_put_px(fb, x + 6, y + 5, screw_col);
+    fb_fill_rect(fb, x + w - 8, y + 4, 3, 3, border);
+    fb_put_px(fb, x + w - 7, y + 5, screw_col);
+}
+
+static void fb_draw_pointer_tri(uint16_t *fb, int x, int y, uint16_t fill, uint16_t outline) {
+    for (int row = 0; row < 11; row++) {
+        int half = (row <= 5) ? row : (10 - row);
+        for (int dx = 0; dx <= half + 1; dx++) {
+            uint16_t c = (dx == 0 || dx == half + 1) ? outline : fill;
+            fb_put_px(fb, x + dx, y + row, c);
+        }
+    }
+}
+
+static void draw_pocket_background(uint16_t *fb) {
+    uint16_t bg_light = rgb_to_be565(72, 212, 216);
+    uint16_t bg_grid  = rgb_to_be565(56, 186, 192);
+    uint16_t bg_motif = rgb_to_be565(32, 128, 134);
+
+    /* Subtle repeating NGPC-style palm/clover dot motif with LCD grid lines */
+    static const uint8_t motif[8] = {
+        0b01100100,
+        0b10011010,
+        0b01101010,
+        0b00100100,
+        0b00100000,
+        0b01110000,
+        0b00100000,
+        0b00000000
+    };
+
+    for (int y = 0; y < 240; y++) {
+        uint16_t *row = fb + y * 240;
+        int my = (y >> 1) & 15;
+        uint16_t base = (y & 1) ? bg_grid : bg_light;
+        for (int x = 0; x < 240; x++) {
+            uint16_t c = base;
+            int mx = (x >> 1) & 15;
+            if (my < 8 && mx < 8 && (motif[my] & (0x80u >> mx))) {
+                c = bg_motif;
+            } else if (x & 1) {
+                c = bg_grid;
+            }
+            row[x] = c;
+        }
+    }
+}
+
+static void run_sleep_mode(void) {
+    vmupro_audio_clear_ring_buffer();
+    for (int i = 0; i < 2; i++) {
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+    }
+
+    uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
+    if (fb) {
+        fb_draw_text5x7(fb, 66, 114, "SLEEP MODE", rgb_to_be565(120, 120, 120), 2);
+        vmupro_push_double_buffer_frame();
+    }
+    vmupro_sleep_ms(500);
+
+    for (int i = 0; i < 2; i++) {
+        vmupro_display_clear(VMUPRO_COLOR_BLACK);
+        vmupro_push_double_buffer_frame();
+    }
+
+    while (vmupro_btn_anything_held()) {
+        vmupro_btn_read();
+        vmupro_sleep_ms(30);
+    }
+
+    while (1) {
+        vmupro_btn_read();
+        if (vmupro_btn_pressed(Btn_A) || vmupro_btn_pressed(Btn_B) ||
+            vmupro_btn_pressed(Btn_Power) || vmupro_btn_pressed(Btn_Mode) ||
+            vmupro_btn_pressed(Btn_Bottom)) {
+            break;
+        }
+        vmupro_sleep_ms(100);
+    }
+
+    while (vmupro_btn_anything_held()) {
+        vmupro_btn_read();
+        vmupro_sleep_ms(20);
+    }
+}
+
 static void run_pause_menu(void) {
     const int NUM_ITEMS = 8;
     int sel = 0;
     bool in_menu = true;
-    char line[48];
-    const char *fs_names[4] = { "OFF", "Auto", "30fps", "20fps" };
+
+    const char *scale_names[3]  = { "1.5X FULL", "1:1 NATIV", "2X CROP" };
+    const char *filter_names[3] = { "OFF", "SCANLINE", "LCD GRID" };
+    const char *skip_names[4]   = { "AUTO", "30FPS", "20FPS", "OFF" };
+
+    const uint16_t col_navy   = rgb_to_be565(24, 36, 136);
+    const uint16_t col_white  = rgb_to_be565(250, 250, 252);
+    const uint16_t col_yellow = rgb_to_be565(248, 228, 48);
+    const uint16_t col_pink   = rgb_to_be565(248, 168, 176);
+    const uint16_t col_red    = rgb_to_be565(192, 40, 40);
+    const uint16_t col_blue   = rgb_to_be565(32, 112, 248);
+    const uint16_t col_black  = rgb_to_be565(0, 0, 0);
 
     vmupro_audio_clear_ring_buffer();
+    g_volume = vmupro_get_global_volume();
 
     while (in_menu) {
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        vmupro_set_font(VMUPRO_FONT_SMALL);
-        vmupro_draw_text("NGPC MENU", 12, 8, VMUPRO_COLOR_VMUGREEN, VMUPRO_COLOR_BLACK);
-        vmupro_draw_text(g_fps_str, 12, 24, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
+        uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
+        if (fb) {
+            draw_pocket_background(fb);
 
-        for (int i = 0; i < NUM_ITEMS; i++) {
-            const char *pfx = (i == sel) ? "> " : "  ";
-            vmupro_color_t col = (i == sel) ? VMUPRO_COLOR_VMUGREEN : VMUPRO_COLOR_WHITE;
-            switch (i) {
-                case 0:
-                    vmupro_snprintf(line, sizeof(line), "%sResume Game", pfx);
-                    break;
-                case 1:
-                    vmupro_snprintf(line, sizeof(line), "%sAudio: %s", pfx,
-                                     g_audio_enabled ? "ON" : "OFF");
-                    break;
-                case 2:
-                    vmupro_snprintf(line, sizeof(line), "%sFrameskip: %s", pfx,
-                                     fs_names[g_frameskip_mode]);
-                    break;
-                case 3:
-                    vmupro_snprintf(line, sizeof(line), "%sScale: %s", pfx,
-                                     g_scale_1_5x ? "1.5x Full" : "1:1 Native");
-                    break;
-                case 4:
-                    vmupro_snprintf(line, sizeof(line), "%sFPS HUD: %s", pfx,
-                                     g_show_fps ? "ON" : "OFF");
-                    break;
-                case 5:
-                    vmupro_snprintf(line, sizeof(line), "%sReset Game", pfx);
-                    break;
-                case 6:
-                    vmupro_snprintf(line, sizeof(line), "%sLoad Different ROM", pfx);
-                    break;
-                case 7:
-                    vmupro_snprintf(line, sizeof(line), "%sExit to VMUPro OS", pfx);
-                    break;
+            /* Top yellow banner: POCKET MENU */
+            fb_draw_pocket_card(fb, 16, 6, 208, 24, col_yellow, col_navy, col_white);
+            fb_draw_text5x7(fb, 54, 11, "POCKET MENU", col_navy, 2);
+
+            /* 2x4 Card Grid */
+            for (int i = 0; i < NUM_ITEMS; i++) {
+                int col_idx = i & 1;
+                int row_idx = i >> 1;
+                int cx = (col_idx == 0) ? 14 : 128;
+                int cy = 36 + row_idx * 36;
+                bool active = (i == sel);
+
+                uint16_t card_fill   = active ? col_pink : col_white;
+                uint16_t card_border = active ? col_red  : col_navy;
+                uint16_t text_col    = active ? col_red  : col_navy;
+
+                fb_draw_pocket_card(fb, cx, cy, 100, 32, card_fill, card_border, col_yellow);
+                if (active) {
+                    fb_draw_pointer_tri(fb, cx - 10, cy + 10, col_blue, col_black);
+                }
+
+                char l1[16] = {0};
+                char l2[16] = {0};
+                switch (i) {
+                    case 0:
+                        vmupro_snprintf(l1, sizeof(l1), "RESUME");
+                        break;
+                    case 1:
+                        vmupro_snprintf(l1, sizeof(l1), "SCALE");
+                        vmupro_snprintf(l2, sizeof(l2), "%s", scale_names[g_scale_mode]);
+                        break;
+                    case 2:
+                        vmupro_snprintf(l1, sizeof(l1), "FILTER");
+                        vmupro_snprintf(l2, sizeof(l2), "%s", filter_names[g_lcd_filter]);
+                        break;
+                    case 3:
+                        vmupro_snprintf(l1, sizeof(l1), "FRAMESKIP");
+                        vmupro_snprintf(l2, sizeof(l2), "%s", skip_names[g_frameskip_mode]);
+                        break;
+                    case 4:
+                        vmupro_snprintf(l1, sizeof(l1), "VOLUME");
+                        vmupro_snprintf(l2, sizeof(l2), "%u%%", (unsigned)g_volume);
+                        break;
+                    case 5:
+                        vmupro_snprintf(l1, sizeof(l1), "SLEEP");
+                        break;
+                    case 6:
+                        vmupro_snprintf(l1, sizeof(l1), "LOAD ROM");
+                        break;
+                    case 7:
+                        vmupro_snprintf(l1, sizeof(l1), "EXIT OS");
+                        break;
+                }
+
+                if (l2[0]) {
+                    fb_draw_text5x7(fb, cx + 10, cy + 7,  l1, text_col, 1);
+                    fb_draw_text5x7(fb, cx + 10, cy + 18, l2, text_col, 1);
+                } else {
+                    fb_draw_text5x7(fb, cx + 12, cy + 12, l1, text_col, 1);
+                }
             }
-            vmupro_draw_text(line, 12, 48 + i * 20, col, VMUPRO_COLOR_BLACK);
+
+            /* Bottom-left yellow SELECT / FPS status bar */
+            fb_fill_rect(fb, 10, 198, 104, 32, col_yellow);
+            if (g_show_fps) {
+                fb_draw_text5x7(fb, 14, 202, g_fps_str, col_red, 1);
+                fb_draw_text5x7(fb, 14, 214, "MODE:FPS HUD", col_navy, 1);
+            } else {
+                fb_draw_text5x7(fb, 16, 203, "SELECT", col_red, 1);
+                fb_draw_text5x7(fb, 16, 216, "A:OK  B:BACK", col_navy, 1);
+            }
+
+            /* Bottom-right yellow CURRENT TIME box */
+            uint64_t up_sec = vmupro_get_time_us() / 1000000ULL;
+            unsigned tot_min = (unsigned)((up_sec / 60ULL) % (24ULL * 60ULL));
+            unsigned hr24 = tot_min / 60u;
+            unsigned mn   = tot_min % 60u;
+            bool is_pm = (hr24 >= 12u);
+            unsigned hr12 = hr24 % 12u;
+            if (hr12 == 0u) hr12 = 12u;
+            char time_str[16];
+            vmupro_snprintf(time_str, sizeof(time_str), "%u:%02u %s",
+                             hr12, mn, is_pm ? "PM" : "AM");
+
+            fb_fill_rect(fb, 120, 184, 110, 46, col_yellow);
+            fb_draw_text5x7(fb, 126, 188, "CURRENT", col_navy, 1);
+            fb_draw_text5x7(fb, 126, 199, "TIME", col_navy, 1);
+            fb_draw_text5x7(fb, 134, 214, time_str, col_navy, 1);
         }
 
-        vmupro_draw_text("A:Select  B:Resume", 12, 220, VMUPRO_COLOR_WHITE, VMUPRO_COLOR_BLACK);
         vmupro_push_double_buffer_frame();
 
         vmupro_btn_read();
-        if (vmupro_btn_pressed(DPad_Up)) {
-            sel = (sel + NUM_ITEMS - 1) % NUM_ITEMS;
+        if (vmupro_btn_pressed(DPad_Left) || vmupro_btn_pressed(DPad_Right)) {
+            sel ^= 1;
+        } else if (vmupro_btn_pressed(DPad_Up)) {
+            sel = (sel + NUM_ITEMS - 2) % NUM_ITEMS;
         } else if (vmupro_btn_pressed(DPad_Down)) {
-            sel = (sel + 1) % NUM_ITEMS;
+            sel = (sel + 2) % NUM_ITEMS;
+        } else if (vmupro_btn_pressed(Btn_Mode)) {
+            g_show_fps = !g_show_fps;
         } else if (vmupro_btn_pressed(Btn_B) || vmupro_btn_pressed(Btn_Bottom)) {
             in_menu = false;
         } else if (vmupro_btn_pressed(Btn_A)) {
@@ -519,22 +861,21 @@ static void run_pause_menu(void) {
                     in_menu = false;
                     break;
                 case 1:
-                    g_audio_enabled = !g_audio_enabled;
-                    if (!g_audio_enabled) vmupro_audio_clear_ring_buffer();
+                    g_scale_mode = (g_scale_mode + 1) % 3;
                     break;
                 case 2:
+                    g_lcd_filter = (g_lcd_filter + 1) % 3;
+                    break;
+                case 3:
                     g_frameskip_mode = (g_frameskip_mode + 1) % 4;
                     g_vars_dirty = true;
                     break;
-                case 3:
-                    g_scale_1_5x = !g_scale_1_5x;
-                    break;
                 case 4:
-                    g_show_fps = !g_show_fps;
+                    g_volume = (uint8_t)((g_volume + 10) % 110);
+                    vmupro_set_global_volume(g_volume);
                     break;
                 case 5:
-                    retro_reset();
-                    in_menu = false;
+                    run_sleep_mode();
                     break;
                 case 6:
                     g_reload_rom = true;
@@ -666,6 +1007,7 @@ void app_main(void) {
         }
 
         vmupro_audio_start_listen_mode();
+        g_volume = vmupro_get_global_volume();
         g_clear_frames = 2;
 
         const uint64_t FRAME_US = 16667;
