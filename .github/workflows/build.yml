@@ -279,7 +279,7 @@ jobs:
           s = re.sub(r'if\s*\(\s*rom_found\s*\)', fallback_snk, s, count=1)
           with open(rmain, "w") as f: f.write(s)
 
-          # 6. Patch neopopsound.c: dynamic dacBufferL + pure 32-bit int DC blocker
+          # 6. Patch neopopsound.c
           snd_path = "main/race/neopopsound.c"
           with open(snd_path, "r") as f: s = f.read()
           s = re.sub(r'#define\s+DAC_BUFFERSIZE\s+\(256\s*\*\s*1024\)', '#define DAC_BUFFERSIZE 8192', s)
@@ -365,16 +365,63 @@ jobs:
           with open(cz_path, "w") as f: f.write(s)
           PYEOF
 
-      - name: Prepare 76x76 icon.bmp
+      - name: Prepare Icon and Background Assets
         shell: bash
         run: |
-          if [ -f icon.png ] || [ -f icon.PNG ]; then
-            python3 -m venv /tmp/iconv
-            /tmp/iconv/bin/pip install -q pillow
-            /tmp/iconv/bin/python -c "import os; from PIL import Image; s='icon.png' if os.path.exists('icon.png') else 'icon.PNG'; im=Image.open(s).convert('RGBA'); im.thumbnail((76,76),Image.Resampling.LANCZOS); c=Image.new('RGBA',(76,76),(0,0,0,255)); c.alpha_composite(im,((76-im.width)//2,(76-im.height)//2)); c.convert('RGB').save('icon.bmp',format='BMP')"
-          else
-            cp vmupro-sdk/examples/network/icon.bmp icon.bmp
-          fi
+          python3 -m venv /tmp/iconv
+          /tmp/iconv/bin/pip install -q pillow
+          /tmp/iconv/bin/python - << 'PYEOF'
+          import os, shutil
+          from PIL import Image
+
+          def find_file(names):
+              for n in names:
+                  if os.path.exists(n):
+                      return n
+              return None
+
+          def to_be565(r, g, b):
+              le = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+              return ((le & 0xFF) << 8) | (le >> 8)
+
+          # 1. App Icon -> 76x76 icon.bmp
+          icon_src = find_file(["icon.png", "icon.PNG", "icon.jpg", "icon.JPG"])
+          if icon_src:
+              im = Image.open(icon_src).convert("RGBA")
+              im.thumbnail((76, 76), Image.Resampling.LANCZOS)
+              c = Image.new("RGBA", (76, 76), (0, 0, 0, 255))
+              c.alpha_composite(im, ((76 - im.width) // 2, (76 - im.height) // 2))
+              c.convert("RGB").save("icon.bmp", format="BMP")
+          else:
+              shutil.copy("vmupro-sdk/examples/network/icon.bmp", "icon.bmp")
+
+          # 2. Menu Tile (tile.jpg -> 64x64) & Native Bezel (background.jpg -> 240x240)
+          tile_src = find_file(["tile.jpg", "tile.JPG", "tile.jpeg", "tile.png", "tile.PNG"])
+          if tile_src:
+              tim = Image.open(tile_src).convert("RGB").resize((64, 64), Image.Resampling.LANCZOS)
+              tile_px = [to_be565(*tim.getpixel((x, y))) for y in range(64) for x in range(64)]
+          else:
+              c0 = to_be565(72, 212, 216)
+              tile_px = [c0] * (64 * 64)
+
+          bg_src = find_file(["background.jpg", "background.JPG", "background.jpeg", "background.png", "background.PNG"])
+          if bg_src:
+              bim = Image.open(bg_src).convert("RGB").resize((240, 240), Image.Resampling.LANCZOS)
+              bg_px = [to_be565(*bim.getpixel((x, y))) for y in range(240) for x in range(240)]
+          else:
+              bg_px = [0] * (240 * 240)
+
+          with open("main/bg_assets.h", "w") as f:
+              f.write("#pragma once\n#include <stdint.h>\n\n")
+              f.write("static const uint16_t k_menu_tile[64 * 64] = {\n")
+              for i in range(0, len(tile_px), 16):
+                  f.write("    " + ", ".join(f"0x{v:04X}" for v in tile_px[i:i+16]) + ",\n")
+              f.write("};\n\n")
+              f.write("static const uint16_t k_native_bg[240 * 240] = {\n")
+              for i in range(0, len(bg_px), 16):
+                  f.write("    " + ", ".join(f"0x{v:04X}" for v in bg_px[i:i+16]) + ",\n")
+              f.write("};\n")
+          PYEOF
 
       - name: Compile and Package ngpc.vmupack
         shell: bash
