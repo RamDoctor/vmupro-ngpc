@@ -9,6 +9,7 @@
 #include "vmupro_sdk.h"
 #include "libretro.h"
 #include <streams/file_stream.h>
+#include "bg_assets.h"
 
 #define ROM_DIR      "/sdcard/roms/ngpc"
 #define SAVES_ROOT   "/sdcard/saves"
@@ -16,6 +17,17 @@
 #define CFG_PATH     "/sdcard/saves/ngpc/ngpc.cfg"
 #define LAST_PATH    "/sdcard/saves/ngpc/last.txt"
 #define CFG_MAGIC    0x4E475032u
+
+/* =========================================================================
+ * Options Menu Tiled Background Scroll Settings (tile.jpg)
+ * - MENU_SCROLL_US_PER_PX: Microseconds per 1-pixel step (HIGHER = SLOWER)
+ *     e.g. 75000 = ~13 px/sec (slow), 40000 = ~25 px/sec, 120000 = very slow
+ * - MENU_SCROLL_DIR_X: +1 = scroll LEFT, -1 = scroll RIGHT, 0 = no X scroll
+ * - MENU_SCROLL_DIR_Y: +1 = scroll UP,   -1 = scroll DOWN,  0 = no Y scroll
+ * ========================================================================= */
+#define MENU_SCROLL_US_PER_PX 75000ULL
+#define MENU_SCROLL_DIR_X     1
+#define MENU_SCROLL_DIR_Y     1
 
 extern unsigned char *mainram;
 extern unsigned char *mainrom;
@@ -488,13 +500,18 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
     if (!data) return;
     uint64_t t0 = vmupro_get_time_us();
 
-    if (g_clear_frames > 0) {
-        vmupro_display_clear(VMUPRO_COLOR_BLACK);
-        g_clear_frames--;
-    }
-
     uint16_t *dst_fb = (uint16_t *)vmupro_get_back_buffer();
     if (!dst_fb) return;
+
+    if (g_clear_frames > 0) {
+        if (g_scale_mode == 1 && width == 160 && height == 152) {
+            /* Fill both double-buffers with background.jpg bezel once for 1:1 Native */
+            memcpy(dst_fb, k_native_bg, 240 * 240 * sizeof(uint16_t));
+        } else {
+            memset(dst_fb, 0, 240 * 240 * sizeof(uint16_t));
+        }
+        g_clear_frames--;
+    }
 
     const uint8_t *src_bytes = (const uint8_t *)data;
     uint32_t line_buf[120];
@@ -822,35 +839,14 @@ static void fb_draw_pointer_tri(uint16_t *fb, int x, int y, uint16_t fill, uint1
     }
 }
 
-static void draw_pocket_background(uint16_t *fb) {
-    uint16_t bg_light = rgb_to_be565(72, 212, 216);
-    uint16_t bg_grid  = rgb_to_be565(56, 186, 192);
-    uint16_t bg_motif = rgb_to_be565(32, 128, 134);
-
-    static const uint8_t motif[8] = {
-        0b01100100,
-        0b10011010,
-        0b01101010,
-        0b00100100,
-        0b00100000,
-        0b01110000,
-        0b00100000,
-        0b00000000
-    };
-
+static void draw_pocket_background(uint16_t *fb, int scroll_x, int scroll_y) {
     for (int y = 0; y < 240; y++) {
+        unsigned ty = (unsigned)(y + scroll_y) & 63u;
+        const uint16_t *trow = &k_menu_tile[ty * 64u];
         uint16_t *row = fb + y * 240;
-        int my = (y >> 1) & 15;
-        uint16_t base = (y & 1) ? bg_grid : bg_light;
         for (int x = 0; x < 240; x++) {
-            uint16_t c = base;
-            int mx = (x >> 1) & 15;
-            if (my < 8 && mx < 8 && (motif[my] & (0x80u >> mx))) {
-                c = bg_motif;
-            } else if (x & 1) {
-                c = bg_grid;
-            }
-            row[x] = c;
+            unsigned tx = (unsigned)(x + scroll_x) & 63u;
+            row[x] = trow[tx];
         }
     }
 }
@@ -936,9 +932,13 @@ static void run_pause_menu(void) {
         char time_str[16];
         format_uptime_clock(time_str, sizeof(time_str));
 
+        uint32_t scroll_step = (uint32_t)(now_us / MENU_SCROLL_US_PER_PX);
+        int scroll_x = (int)scroll_step * MENU_SCROLL_DIR_X;
+        int scroll_y = (int)scroll_step * MENU_SCROLL_DIR_Y;
+
         uint16_t *fb = (uint16_t *)vmupro_get_back_buffer();
         if (fb) {
-            draw_pocket_background(fb);
+            draw_pocket_background(fb, scroll_x, scroll_y);
 
             /* Top yellow banner centered */
             fb_draw_pocket_card(fb, 16, 6, 208, 24, col_yellow, col_navy, col_white);
@@ -987,11 +987,10 @@ static void run_pause_menu(void) {
                     }
                 } else {
                     if (i == 3) {
-                        /* VOLUME: 10-segment display strictly inside card boundaries (cx+13..cx+86) */
+                        /* VOLUME: 10-segment display strictly inside card boundaries */
                         fb_draw_text5x7_centered(fb, cx, 100, cy + 6, "VOLUME", text_col, 1);
                         int filled_segs = (g_volume + 5) / 10;
                         if (filled_segs > 10) filled_segs = 10;
-                        /* 10 segments * 5px + 9 gaps * 2px = 68px -> (100 - 68)/2 = 16px margin */
                         int seg_x0 = cx + 16;
                         uint16_t empty_col = active ? col_seg_dimp : col_seg_dim;
                         for (int s = 0; s < 10; s++) {
