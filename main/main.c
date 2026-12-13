@@ -15,7 +15,7 @@
 #define STATE_DIR    "/sdcard/saves/ngpc"
 #define CFG_PATH     "/sdcard/saves/ngpc/ngpc.cfg"
 #define LAST_PATH    "/sdcard/saves/ngpc/last.txt"
-#define CFG_MAGIC    0x4E475034u
+#define CFG_MAGIC    0x4E475035u
 
 /* =========================================================================
  * Options Menu Tiled Background Scroll Settings (tile.jpg)
@@ -48,9 +48,10 @@ typedef struct {
     int lcd_filter;
     int frameskip_mode;
     uint8_t volume;
+    uint8_t brightness;
+    uint8_t native_bg;
     uint8_t show_fps;
     uint8_t quick_resume;
-    uint16_t clock_offset_min;
 } ngpc_cfg_t;
 
 static bool g_running = true;
@@ -61,11 +62,12 @@ static char g_cur_rom_path[256] = {0};
 
 static int  g_scale_mode = 0;     /* 0=1.5X, 1=1:1, 2=2X Crop */
 static int  g_lcd_filter = 0;     /* 0=OFF, 1=Scanlines, 2=LCD Grid */
+static bool g_native_bg = true;   /* background.jpg bezel in 1:1 Native mode */
 static bool g_show_fps = false;
 static bool g_quick_resume = false;
-static uint16_t g_clock_offset_min = 0; /* 0..1439, press MODE in menu to +15m */
-static uint8_t g_volume = 80;           /* 0..100 in steps of 10 */
-static int  g_frameskip_mode = 1;       /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
+static uint8_t g_volume = 80;     /* 0..100 in steps of 10 */
+static uint8_t g_brightness = 80; /* 0..100 in steps of 10 */
+static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
 
@@ -280,6 +282,10 @@ static void load_settings(void) {
     if (os_vol <= 100) {
         g_volume = (uint8_t)(((os_vol + 5) / 10) * 10);
     }
+    uint8_t os_br = vmupro_get_global_brightness();
+    if (os_br <= 100) {
+        g_brightness = (uint8_t)(((os_br + 5) / 10) * 10);
+    }
 
     FILE *fp = fopen(CFG_PATH, "rb");
     if (!fp) return;
@@ -291,7 +297,11 @@ static void load_settings(void) {
         if (cfg.lcd_filter >= 0 && cfg.lcd_filter <= 2) g_lcd_filter = cfg.lcd_filter;
         if (cfg.frameskip_mode >= 0 && cfg.frameskip_mode <= 3) g_frameskip_mode = cfg.frameskip_mode;
         if (cfg.volume <= 100) g_volume = (uint8_t)(((cfg.volume + 5) / 10) * 10);
-        if (cfg.clock_offset_min < 1440u) g_clock_offset_min = cfg.clock_offset_min;
+        if (cfg.brightness <= 100) {
+            g_brightness = (uint8_t)(((cfg.brightness + 5) / 10) * 10);
+            vmupro_set_global_brightness(g_brightness);
+        }
+        g_native_bg = (cfg.native_bg != 0);
         g_show_fps = (cfg.show_fps != 0);
         g_quick_resume = (cfg.quick_resume != 0);
     }
@@ -304,9 +314,10 @@ static bool save_settings(void) {
         .lcd_filter = g_lcd_filter,
         .frameskip_mode = g_frameskip_mode,
         .volume = g_volume,
+        .brightness = g_brightness,
+        .native_bg = g_native_bg ? 1 : 0,
         .show_fps = g_show_fps ? 1 : 0,
-        .quick_resume = g_quick_resume ? 1 : 0,
-        .clock_offset_min = g_clock_offset_min
+        .quick_resume = g_quick_resume ? 1 : 0
     };
     FILE *fp = fopen(CFG_PATH, "wb");
     if (!fp) return false;
@@ -319,11 +330,13 @@ static void restore_default_settings(void) {
     g_scale_mode = 0;
     g_lcd_filter = 0;
     g_frameskip_mode = 1;
+    g_native_bg = true;
     g_show_fps = false;
     g_quick_resume = false;
-    g_clock_offset_min = 0;
     g_volume = 80;
+    g_brightness = 80;
     g_vars_dirty = true;
+    vmupro_set_global_brightness(g_brightness);
     save_settings();
 }
 
@@ -508,8 +521,8 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
     if (!dst_fb) return;
 
     if (g_clear_frames > 0) {
-        if (g_scale_mode == 1 && width == 160 && height == 152) {
-            /* Fill all framebuffers with background.jpg bezel for 1:1 Native */
+        if (g_scale_mode == 1 && g_native_bg && width == 160 && height == 152) {
+            /* Fill all framebuffers with background.jpg bezel once (0 ms runtime cost after) */
             memcpy(dst_fb, k_native_bg, 240 * 240 * sizeof(uint16_t));
         } else {
             memset(dst_fb, 0, 240 * 240 * sizeof(uint16_t));
@@ -843,6 +856,18 @@ static void fb_draw_pointer_tri(uint16_t *fb, int x, int y, uint16_t fill, uint1
     }
 }
 
+static void fb_draw_seg_bar(uint16_t *fb, int cx, int cy, int val_0_to_100,
+                            uint16_t fill_col, uint16_t empty_col) {
+    int filled_segs = (val_0_to_100 + 5) / 10;
+    if (filled_segs > 10) filled_segs = 10;
+    /* 10 segments * 5px + 9 gaps * 2px = 68px -> centered inside 100px card */
+    int seg_x0 = cx + 16;
+    for (int s = 0; s < 10; s++) {
+        uint16_t sc = (s < filled_segs) ? fill_col : empty_col;
+        fb_fill_rect(fb, seg_x0 + s * 7, cy, 5, 7, sc);
+    }
+}
+
 static void draw_pocket_background(uint16_t *fb, int scroll_x, int scroll_y) {
     for (int y = 0; y < 240; y++) {
         unsigned ty = (unsigned)(y + scroll_y) & 63u;
@@ -853,17 +878,6 @@ static void draw_pocket_background(uint16_t *fb, int scroll_x, int scroll_y) {
             row[x] = trow[tx];
         }
     }
-}
-
-static void format_current_clock(char *out, size_t out_sz) {
-    uint64_t up_sec = vmupro_get_time_us() / 1000000ULL;
-    unsigned tot_min = (unsigned)(((up_sec / 60ULL) + (uint64_t)g_clock_offset_min) % (24ULL * 60ULL));
-    unsigned hr24 = tot_min / 60u;
-    unsigned mn   = tot_min % 60u;
-    bool is_pm = (hr24 >= 12u);
-    unsigned hr12 = hr24 % 12u;
-    if (hr12 == 0u) hr12 = 12u;
-    vmupro_snprintf(out, out_sz, "%u:%02u %s", hr12, mn, is_pm ? "PM" : "AM");
 }
 
 static void run_sleep_standby(void) {
@@ -903,11 +917,10 @@ static void run_sleep_standby(void) {
 }
 
 static void run_pause_menu(void) {
-    const int NUM_ITEMS = 8;
-    int page = 0; /* 0 = POCKET MENU, 1 = SETTINGS */
+    int page = 0; /* 0 = POCKET MENU (8 cards), 1 = SETTINGS (10 cards) */
     int sel = 0;
     bool in_menu = true;
-    char status_msg[20] = "";
+    char status_msg[24] = "";
     uint64_t status_until_us = 0;
 
     const char *scale_names[3]  = { "1.5X FULL", "1:1 NATIV", "2X CROP" };
@@ -933,8 +946,10 @@ static void run_pause_menu(void) {
             status_until_us = 0;
         }
 
-        char time_str[16];
-        format_current_clock(time_str, sizeof(time_str));
+        int num_items = (page == 0) ? 8 : 10;
+        int card_h    = (page == 0) ? 32 : 28;
+        int row_pitch = (page == 0) ? 36 : 32;
+        int grid_y0   = (page == 0) ? 36 : 33;
 
         uint32_t scroll_step = (uint32_t)(now_us / MENU_SCROLL_US_PER_PX);
         int scroll_x = (int)scroll_step * MENU_SCROLL_DIR_X;
@@ -950,21 +965,21 @@ static void run_pause_menu(void) {
                                      (page == 0) ? "POCKET MENU" : "SETTINGS",
                                      col_navy, 2);
 
-            /* 2x4 Card Grid */
-            for (int i = 0; i < NUM_ITEMS; i++) {
+            /* Card Grid */
+            for (int i = 0; i < num_items; i++) {
                 int col_idx = i & 1;
                 int row_idx = i >> 1;
                 int cx = (col_idx == 0) ? 14 : 128;
-                int cy = 36 + row_idx * 36;
+                int cy = grid_y0 + row_idx * row_pitch;
                 bool active = (i == sel);
 
                 uint16_t card_fill   = active ? col_pink : col_white;
                 uint16_t card_border = active ? col_red  : col_navy;
                 uint16_t text_col    = active ? col_red  : col_navy;
 
-                fb_draw_pocket_card(fb, cx, cy, 100, 32, card_fill, card_border, col_yellow);
+                fb_draw_pocket_card(fb, cx, cy, 100, card_h, card_fill, card_border, col_yellow);
                 if (active) {
-                    fb_draw_pointer_tri(fb, cx - 10, cy + 10, col_blue, col_black);
+                    fb_draw_pointer_tri(fb, cx - 10, cy + (card_h - 11) / 2, col_blue, col_black);
                 }
 
                 if (page == 0) {
@@ -991,16 +1006,15 @@ static void run_pause_menu(void) {
                     }
                 } else {
                     if (i == 3) {
-                        /* VOLUME: 10-segment display strictly inside card boundaries */
-                        fb_draw_text5x7_centered(fb, cx, 100, cy + 6, "VOLUME", text_col, 1);
-                        int filled_segs = (g_volume + 5) / 10;
-                        if (filled_segs > 10) filled_segs = 10;
-                        int seg_x0 = cx + 16;
-                        uint16_t empty_col = active ? col_seg_dimp : col_seg_dim;
-                        for (int s = 0; s < 10; s++) {
-                            uint16_t sc = (s < filled_segs) ? text_col : empty_col;
-                            fb_fill_rect(fb, seg_x0 + s * 7, cy + 17, 5, 8, sc);
-                        }
+                        /* VOLUME: 10-segment indicator inside card boundaries */
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 5, "VOLUME", text_col, 1);
+                        fb_draw_seg_bar(fb, cx, cy + 15, g_volume, text_col,
+                                        active ? col_seg_dimp : col_seg_dim);
+                    } else if (i == 5) {
+                        /* BRIGHTNESS: 10-segment indicator inside card boundaries */
+                        fb_draw_text5x7_centered(fb, cx, 100, cy + 5, "BRIGHTNESS", text_col, 1);
+                        fb_draw_seg_bar(fb, cx, cy + 15, g_brightness, text_col,
+                                        active ? col_seg_dimp : col_seg_dim);
                     } else {
                         char l1[16] = {0};
                         char l2[16] = {0};
@@ -1018,46 +1032,45 @@ static void run_pause_menu(void) {
                                 vmupro_snprintf(l2, sizeof(l2), "%s", skip_names[g_frameskip_mode]);
                                 break;
                             case 4:
+                                vmupro_snprintf(l1, sizeof(l1), "NATIVE BG");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", g_native_bg ? "ON" : "OFF");
+                                break;
+                            case 6:
                                 vmupro_snprintf(l1, sizeof(l1), "QUICK RES");
                                 vmupro_snprintf(l2, sizeof(l2), "%s", g_quick_resume ? "ON" : "OFF");
                                 break;
-                            case 5:
+                            case 7:
                                 vmupro_snprintf(l1, sizeof(l1), "FPS HUD");
                                 vmupro_snprintf(l2, sizeof(l2), "%s", g_show_fps ? "ON" : "OFF");
                                 break;
-                            case 6:
+                            case 8:
                                 vmupro_snprintf(l1, sizeof(l1), "SAVE CFG");
                                 break;
-                            case 7:
+                            case 9:
                                 vmupro_snprintf(l1, sizeof(l1), "DEFAULTS");
                                 break;
                         }
                         if (l2[0]) {
-                            fb_draw_text5x7_centered(fb, cx, 100, cy + 7,  l1, text_col, 1);
-                            fb_draw_text5x7_centered(fb, cx, 100, cy + 18, l2, text_col, 1);
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 5,  l1, text_col, 1);
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 16, l2, text_col, 1);
                         } else {
-                            fb_draw_text5x7_centered(fb, cx, 100, cy + 12, l1, text_col, 1);
+                            fb_draw_text5x7_centered(fb, cx, 100, cy + 10, l1, text_col, 1);
                         }
                     }
                 }
             }
 
-            /* Bottom-left yellow SELECT / Status box (centered) */
-            fb_fill_rect(fb, 10, 198, 104, 32, col_yellow);
+            /* Bottom centered yellow SELECT / Status bar */
+            fb_draw_pocket_card(fb, 14, 196, 212, 34, col_yellow, col_navy, col_white);
             if (status_msg[0]) {
-                fb_draw_text5x7_centered(fb, 10, 104, 210, status_msg, col_red, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 209, status_msg, col_red, 1);
             } else if (g_show_fps) {
-                fb_draw_text5x7_centered(fb, 10, 104, 203, g_fps_str, col_red, 1);
-                fb_draw_text5x7_centered(fb, 10, 104, 216, "A:OK  B:BACK", col_navy, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 202, g_fps_str, col_red, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:SELECT  B:BACK", col_navy, 1);
             } else {
-                fb_draw_text5x7_centered(fb, 10, 104, 203, "SELECT", col_red, 1);
-                fb_draw_text5x7_centered(fb, 10, 104, 216, "A:OK  B:BACK", col_navy, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 202, "SELECT", col_red, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:SELECT  B:BACK", col_navy, 1);
             }
-
-            /* Bottom-right yellow box: Time on top, CURRENT TIME underneath */
-            fb_fill_rect(fb, 120, 184, 110, 46, col_yellow);
-            fb_draw_text5x7_centered(fb, 120, 110, 193, time_str, col_navy, 2);
-            fb_draw_text5x7_centered(fb, 120, 110, 216, "CURRENT TIME", col_navy, 1);
         }
 
         vmupro_push_double_buffer_frame();
@@ -1066,13 +1079,9 @@ static void run_pause_menu(void) {
         if (vmupro_btn_pressed(DPad_Left) || vmupro_btn_pressed(DPad_Right)) {
             sel ^= 1;
         } else if (vmupro_btn_pressed(DPad_Up)) {
-            sel = (sel + NUM_ITEMS - 2) % NUM_ITEMS;
+            sel = (sel + num_items - 2) % num_items;
         } else if (vmupro_btn_pressed(DPad_Down)) {
-            sel = (sel + 2) % NUM_ITEMS;
-        } else if (vmupro_btn_pressed(Btn_Mode)) {
-            g_clock_offset_min = (uint16_t)((g_clock_offset_min + 15u) % 1440u);
-            vmupro_snprintf(status_msg, sizeof(status_msg), "TIME +15M");
-            status_until_us = now_us + 1000000ULL;
+            sel = (sel + 2) % num_items;
         } else if (vmupro_btn_pressed(Btn_Bottom)) {
             in_menu = false;
         } else if (vmupro_btn_pressed(Btn_B)) {
@@ -1152,19 +1161,26 @@ static void run_pause_menu(void) {
                         g_volume = (uint8_t)((g_volume + 10) % 110);
                         if (g_volume == 0) vmupro_audio_clear_ring_buffer();
                         break;
-                    case 4: /* QUICK RES */
+                    case 4: /* NATIVE BG */
+                        g_native_bg = !g_native_bg;
+                        break;
+                    case 5: /* BRIGHTNESS (0..100 in steps of 10) */
+                        g_brightness = (uint8_t)((g_brightness + 10) % 110);
+                        vmupro_set_global_brightness(g_brightness);
+                        break;
+                    case 6: /* QUICK RES */
                         g_quick_resume = !g_quick_resume;
                         save_settings();
                         break;
-                    case 5: /* FPS HUD */
+                    case 7: /* FPS HUD */
                         g_show_fps = !g_show_fps;
                         break;
-                    case 6: /* SAVE CFG */
+                    case 8: /* SAVE CFG */
                         if (save_settings()) vmupro_snprintf(status_msg, sizeof(status_msg), "CFG SAVED!");
                         else vmupro_snprintf(status_msg, sizeof(status_msg), "CFG ERROR");
                         status_until_us = now_us + 1500000ULL;
                         break;
-                    case 7: /* DEFAULTS */
+                    case 9: /* DEFAULTS */
                         restore_default_settings();
                         vmupro_snprintf(status_msg, sizeof(status_msg), "DEFAULTS SET");
                         status_until_us = now_us + 1500000ULL;
