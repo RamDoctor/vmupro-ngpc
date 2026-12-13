@@ -1164,9 +1164,13 @@ static void run_pause_menu(void) {
                     case 4: /* NATIVE BG */
                         g_native_bg = !g_native_bg;
                         break;
-                    case 5: /* BRIGHTNESS (0..100 in steps of 10) */
-                        g_brightness = (uint8_t)((g_brightness + 10) % 110);
+                    case 5: /* BRIGHTNESS (10..100 in steps of 10, never 0) */
+                        g_brightness = (g_brightness <= 10) ? 100 : (uint8_t)(g_brightness - 10);
                         vmupro_set_global_brightness(g_brightness);
+                        vmupro_snprintf(status_msg, sizeof(status_msg), "BRI %u (OS:%u)",
+                                        (unsigned)g_brightness,
+                                        (unsigned)vmupro_get_global_brightness());
+                        status_until_us = now_us + 2000000ULL;
                         break;
                     case 6: /* QUICK RES */
                         g_quick_resume = !g_quick_resume;
