@@ -15,7 +15,7 @@
 #define STATE_DIR    "/sdcard/saves/ngpc"
 #define CFG_PATH     "/sdcard/saves/ngpc/ngpc.cfg"
 #define LAST_PATH    "/sdcard/saves/ngpc/last.txt"
-#define CFG_MAGIC    0x4E475036u
+#define CFG_MAGIC    0x4E475037u
 
 /* =========================================================================
  * Options Menu Tiled Background Scroll Settings (tile.jpg)
@@ -41,6 +41,9 @@ size_t g_mainrom_capacity = 0;
 /* Keep hot framebuffer and DAC ringbuffer in aligned static RAM */
 static uint16_t s_screen_pixels[160 * 152] __attribute__((aligned(4)));
 static uint16_t s_dac_buf[8192] __attribute__((aligned(4)));
+static uint16_t s_base_palette[4096];
+static bool     s_base_palette_valid = false;
+static uint16_t s_scaled_tile[64 * 64];
 
 typedef struct {
     uint32_t magic;
@@ -52,7 +55,6 @@ typedef struct {
     uint8_t native_bg;
     uint8_t show_fps;
     uint8_t quick_resume;
-    uint8_t smooth_audio;
 } ngpc_cfg_t;
 
 static bool g_running = true;
@@ -66,13 +68,11 @@ static int  g_lcd_filter = 0;     /* 0=OFF, 1=Scanlines, 2=LCD Grid */
 static bool g_native_bg = true;   /* background.jpg bezel in 1:1 Native mode */
 static bool g_show_fps = false;
 static bool g_quick_resume = false;
-static bool g_smooth_audio = true;/* Dynamic audio rate cushion prevents crackles */
-static uint8_t g_volume = 80;     /* 0..100 in steps of 10 */
-static uint8_t g_brightness = 80; /* 10..100 in steps of 10 */
-static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
+static uint8_t g_volume = 80;      /* 0..100 in steps of 10 */
+static uint8_t g_brightness = 100; /* 10..100 in steps of 10 (software) */
+static int  g_frameskip_mode = 1;  /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
-static int  g_audio_fill_pct = 0;
 
 static int  g_clear_frames = 4;
 static uint16_t g_input_bits = 0;
@@ -279,38 +279,63 @@ int filestream_eof(RFILE *stream) {
     return (ftell(stream->fp) >= filestream_get_size(stream)) ? 1 : 0;
 }
 
+/* Software Brightness Helpers (zero runtime FPS overhead) */
+static inline uint16_t scale_be565(uint16_t be, uint8_t pct) {
+    if (pct >= 100) return be;
+    uint16_t le = (uint16_t)((be >> 8) | (be << 8));
+    uint32_t r = (((le >> 11) & 0x1Fu) * pct) / 100u;
+    uint32_t g = (((le >> 5)  & 0x3Fu) * pct) / 100u;
+    uint32_t b = ((le         & 0x1Fu) * pct) / 100u;
+    uint16_t out_le = (uint16_t)((r << 11) | (g << 5) | b);
+    return (uint16_t)((out_le >> 8) | (out_le << 8));
+}
+
+static void capture_base_palette(void) {
+    if (!totalpalette) return;
+    for (int i = 0; i < 4096; i++) {
+        s_base_palette[i] = (uint16_t)totalpalette[i];
+    }
+    s_base_palette_valid = true;
+}
+
+static void apply_software_brightness(void) {
+    if (totalpalette && s_base_palette_valid) {
+        for (int i = 0; i < 4096; i++) {
+            totalpalette[i] = (int)scale_be565(s_base_palette[i], g_brightness);
+        }
+    }
+    for (int i = 0; i < 64 * 64; i++) {
+        s_scaled_tile[i] = scale_be565(k_menu_tile[i], g_brightness);
+    }
+}
+
 /* Settings & Save State Helpers */
 static void load_settings(void) {
     uint8_t os_vol = vmupro_get_global_volume();
     if (os_vol <= 100) {
         g_volume = (uint8_t)(((os_vol + 5) / 10) * 10);
     }
-    uint8_t os_br = vmupro_get_global_brightness();
-    if (os_br >= 10 && os_br <= 100) {
-        g_brightness = (uint8_t)(((os_br + 5) / 10) * 10);
-    } else {
-        g_brightness = 80;
-    }
+    g_brightness = 100;
 
     FILE *fp = fopen(CFG_PATH, "rb");
-    if (!fp) return;
-    ngpc_cfg_t cfg;
-    size_t rd = fread(&cfg, 1, sizeof(cfg), fp);
-    fclose(fp);
-    if (rd == sizeof(cfg) && cfg.magic == CFG_MAGIC) {
-        if (cfg.scale_mode >= 0 && cfg.scale_mode <= 2) g_scale_mode = cfg.scale_mode;
-        if (cfg.lcd_filter >= 0 && cfg.lcd_filter <= 2) g_lcd_filter = cfg.lcd_filter;
-        if (cfg.frameskip_mode >= 0 && cfg.frameskip_mode <= 3) g_frameskip_mode = cfg.frameskip_mode;
-        if (cfg.volume <= 100) g_volume = (uint8_t)(((cfg.volume + 5) / 10) * 10);
-        if (cfg.brightness >= 10 && cfg.brightness <= 100) {
-            g_brightness = (uint8_t)(((cfg.brightness + 5) / 10) * 10);
-            vmupro_set_global_brightness(g_brightness);
+    if (fp) {
+        ngpc_cfg_t cfg;
+        size_t rd = fread(&cfg, 1, sizeof(cfg), fp);
+        fclose(fp);
+        if (rd == sizeof(cfg) && cfg.magic == CFG_MAGIC) {
+            if (cfg.scale_mode >= 0 && cfg.scale_mode <= 2) g_scale_mode = cfg.scale_mode;
+            if (cfg.lcd_filter >= 0 && cfg.lcd_filter <= 2) g_lcd_filter = cfg.lcd_filter;
+            if (cfg.frameskip_mode >= 0 && cfg.frameskip_mode <= 3) g_frameskip_mode = cfg.frameskip_mode;
+            if (cfg.volume <= 100) g_volume = (uint8_t)(((cfg.volume + 5) / 10) * 10);
+            if (cfg.brightness >= 10 && cfg.brightness <= 100) {
+                g_brightness = (uint8_t)(((cfg.brightness + 5) / 10) * 10);
+            }
+            g_native_bg = (cfg.native_bg != 0);
+            g_show_fps = (cfg.show_fps != 0);
+            g_quick_resume = (cfg.quick_resume != 0);
         }
-        g_native_bg = (cfg.native_bg != 0);
-        g_show_fps = (cfg.show_fps != 0);
-        g_quick_resume = (cfg.quick_resume != 0);
-        g_smooth_audio = (cfg.smooth_audio != 0);
     }
+    apply_software_brightness();
 }
 
 static bool save_settings(void) {
@@ -323,8 +348,7 @@ static bool save_settings(void) {
         .brightness = g_brightness,
         .native_bg = g_native_bg ? 1 : 0,
         .show_fps = g_show_fps ? 1 : 0,
-        .quick_resume = g_quick_resume ? 1 : 0,
-        .smooth_audio = g_smooth_audio ? 1 : 0
+        .quick_resume = g_quick_resume ? 1 : 0
     };
     FILE *fp = fopen(CFG_PATH, "wb");
     if (!fp) return false;
@@ -340,11 +364,10 @@ static void restore_default_settings(void) {
     g_native_bg = true;
     g_show_fps = false;
     g_quick_resume = false;
-    g_smooth_audio = true;
     g_volume = 80;
-    g_brightness = 80;
+    g_brightness = 100;
     g_vars_dirty = true;
-    vmupro_set_global_brightness(g_brightness);
+    apply_software_brightness();
     save_settings();
 }
 
@@ -518,7 +541,8 @@ static inline uint32_t dim50_be32(uint32_t v) {
 
 static inline uint16_t rgb_to_be565(uint8_t r, uint8_t g, uint8_t b) {
     uint16_t le = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-    return (uint16_t)((le >> 8) | (le << 8));
+    uint16_t be = (uint16_t)((le >> 8) | (le << 8));
+    return scale_be565(be, g_brightness);
 }
 
 static void video_cb(const void *data, unsigned width, unsigned height, size_t pitch) {
@@ -530,7 +554,13 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
 
     if (g_clear_frames > 0) {
         if (g_scale_mode == 1 && g_native_bg && width == 160 && height == 152) {
-            memcpy(dst_fb, k_native_bg, 240 * 240 * sizeof(uint16_t));
+            if (g_brightness >= 100) {
+                memcpy(dst_fb, k_native_bg, 240 * 240 * sizeof(uint16_t));
+            } else {
+                for (int i = 0; i < 240 * 240; i++) {
+                    dst_fb[i] = scale_be565(k_native_bg[i], g_brightness);
+                }
+            }
         } else {
             memset(dst_fb, 0, 240 * 240 * sizeof(uint16_t));
         }
@@ -702,39 +732,9 @@ static size_t audio_batch_cb(const int16_t *data, size_t frames) {
 
     static int16_t mono_buf[1024];
     int32_t gain = k_vol_q8[step];
-
-    /* Dynamic audio rate cushion: keep ring buffer near ~35% so Auto/30fps never underruns */
-    if (g_smooth_audio && frames > 16 && frames <= 900) {
-        size_t out_frames = frames;
-        if (g_audio_fill_pct < 35) {
-            size_t add = (size_t)((35 - g_audio_fill_pct) * 2);
-            if (add > 80) add = 80;
-            out_frames = frames + add;
-        } else if (g_audio_fill_pct > 70) {
-            size_t sub = (size_t)((g_audio_fill_pct - 70) / 2);
-            if (sub > 24) sub = 24;
-            if (frames > sub + 16) out_frames = frames - sub;
-        }
-
-        if (out_frames != frames && out_frames <= 1024) {
-            uint32_t pos_step = (uint32_t)(((uint32_t)(frames - 1) << 16) / (uint32_t)(out_frames - 1));
-            uint32_t pos = 0;
-            for (size_t j = 0; j < out_frames; j++) {
-                uint32_t idx = pos >> 16;
-                uint32_t frac = (pos & 0xFFFFu) >> 8;
-                int32_t s0 = data[idx * 2];
-                int32_t s1 = (idx + 1 < frames) ? data[(idx + 1) * 2] : s0;
-                int32_t samp = s0 + (((s1 - s0) * (int32_t)frac) >> 8);
-                mono_buf[j] = (int16_t)((samp * gain) >> 8);
-                pos += pos_step;
-            }
-            vmupro_audio_add_stream_samples(mono_buf, (int)out_frames, VMUPRO_AUDIO_MONO, false);
-            return frames;
-        }
-    }
-
     size_t remaining = frames;
     const int16_t *src = data;
+
     while (remaining > 0) {
         size_t chunk = (remaining > 1024) ? 1024 : remaining;
         for (size_t i = 0; i < chunk; i++) {
@@ -795,7 +795,6 @@ static const glyph5x7_t k_font5x7[] = {
     {'%', {0x23,0x13,0x08,0x64,0x62}}, {'/', {0x20,0x10,0x08,0x04,0x02}},
     {'-', {0x08,0x08,0x08,0x08,0x08}}, {'+', {0x08,0x08,0x3E,0x08,0x08}},
     {'!', {0x00,0x00,0x5F,0x00,0x00}}, {'&', {0x36,0x49,0x55,0x22,0x50}},
-    {'(', {0x00,0x1C,0x22,0x41,0x00}}, {')', {0x00,0x41,0x22,0x1C,0x00}},
     {'A', {0x7E,0x11,0x11,0x11,0x7E}}, {'B', {0x7F,0x49,0x49,0x49,0x36}},
     {'C', {0x3E,0x41,0x41,0x41,0x22}}, {'D', {0x7F,0x41,0x41,0x22,0x1C}},
     {'E', {0x7F,0x49,0x49,0x49,0x41}}, {'F', {0x7F,0x09,0x09,0x09,0x01}},
@@ -908,7 +907,7 @@ static void fb_draw_seg_bar(uint16_t *fb, int cx, int cy, int val_0_to_100,
 static void draw_pocket_background(uint16_t *fb, int scroll_x, int scroll_y) {
     for (int y = 0; y < 240; y++) {
         unsigned ty = (unsigned)(y + scroll_y) & 63u;
-        const uint16_t *trow = &k_menu_tile[ty * 64u];
+        const uint16_t *trow = &s_scaled_tile[ty * 64u];
         uint16_t *row = fb + y * 240;
         for (int x = 0; x < 240; x++) {
             unsigned tx = (unsigned)(x + scroll_x) & 63u;
@@ -961,16 +960,6 @@ static void run_pause_menu(void) {
     const char *filter_names[3] = { "OFF", "SCANLINE", "LCD GRID" };
     const char *skip_names[4]   = { "AUTO", "30FPS", "20FPS", "OFF" };
 
-    const uint16_t col_navy     = rgb_to_be565(24, 36, 136);
-    const uint16_t col_white    = rgb_to_be565(250, 250, 252);
-    const uint16_t col_yellow   = rgb_to_be565(248, 228, 48);
-    const uint16_t col_pink     = rgb_to_be565(248, 168, 176);
-    const uint16_t col_red      = rgb_to_be565(192, 40, 40);
-    const uint16_t col_blue     = rgb_to_be565(32, 112, 248);
-    const uint16_t col_black    = rgb_to_be565(0, 0, 0);
-    const uint16_t col_seg_dim  = rgb_to_be565(196, 206, 224);
-    const uint16_t col_seg_dimp = rgb_to_be565(224, 132, 140);
-
     vmupro_audio_clear_ring_buffer();
 
     while (in_menu) {
@@ -979,6 +968,16 @@ static void run_pause_menu(void) {
             status_msg[0] = '\0';
             status_until_us = 0;
         }
+
+        const uint16_t col_navy     = rgb_to_be565(24, 36, 136);
+        const uint16_t col_white    = rgb_to_be565(250, 250, 252);
+        const uint16_t col_yellow   = rgb_to_be565(248, 228, 48);
+        const uint16_t col_pink     = rgb_to_be565(248, 168, 176);
+        const uint16_t col_red      = rgb_to_be565(192, 40, 40);
+        const uint16_t col_blue     = rgb_to_be565(32, 112, 248);
+        const uint16_t col_black    = 0x0000u;
+        const uint16_t col_seg_dim  = rgb_to_be565(196, 206, 224);
+        const uint16_t col_seg_dimp = rgb_to_be565(224, 132, 140);
 
         int num_items = (page == 0) ? 8 : 10;
         int card_h    = (page == 0) ? 32 : 28;
@@ -1039,7 +1038,7 @@ static void run_pause_menu(void) {
                         fb_draw_text5x7_centered(fb, cx, 100, cy + 12, l1, text_col, 1);
                     }
                 } else {
-                    if (i == 4) {
+                    if (i == 3) {
                         /* VOLUME: 10-segment indicator moving UP (0..100) */
                         fb_draw_text5x7_centered(fb, cx, 100, cy + 5, "VOLUME", text_col, 1);
                         fb_draw_seg_bar(fb, cx, cy + 15, g_volume, text_col,
@@ -1065,17 +1064,17 @@ static void run_pause_menu(void) {
                                 vmupro_snprintf(l1, sizeof(l1), "FRAMESKIP");
                                 vmupro_snprintf(l2, sizeof(l2), "%s", skip_names[g_frameskip_mode]);
                                 break;
-                            case 3:
-                                vmupro_snprintf(l1, sizeof(l1), "SMOOTH AUD");
-                                vmupro_snprintf(l2, sizeof(l2), "%s", g_smooth_audio ? "ON" : "OFF");
-                                break;
-                            case 6:
+                            case 4:
                                 vmupro_snprintf(l1, sizeof(l1), "NATIVE BG");
                                 vmupro_snprintf(l2, sizeof(l2), "%s", g_native_bg ? "ON" : "OFF");
                                 break;
-                            case 7:
+                            case 6:
                                 vmupro_snprintf(l1, sizeof(l1), "QUICK RES");
                                 vmupro_snprintf(l2, sizeof(l2), "%s", g_quick_resume ? "ON" : "OFF");
+                                break;
+                            case 7:
+                                vmupro_snprintf(l1, sizeof(l1), "FPS HUD");
+                                vmupro_snprintf(l2, sizeof(l2), "%s", g_show_fps ? "ON" : "OFF");
                                 break;
                             case 8:
                                 vmupro_snprintf(l1, sizeof(l1), "SAVE CFG");
@@ -1100,10 +1099,10 @@ static void run_pause_menu(void) {
                 fb_draw_text5x7_centered(fb, 14, 212, 209, status_msg, col_red, 1);
             } else if (g_show_fps) {
                 fb_draw_text5x7_centered(fb, 14, 212, 202, g_fps_str, col_red, 1);
-                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:OK  B:BACK  MODE:FPS", col_navy, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:SELECT  B:BACK", col_navy, 1);
             } else {
                 fb_draw_text5x7_centered(fb, 14, 212, 202, "SELECT", col_red, 1);
-                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:OK  B:BACK  MODE:FPS", col_navy, 1);
+                fb_draw_text5x7_centered(fb, 14, 212, 215, "A:SELECT  B:BACK", col_navy, 1);
             }
         }
 
@@ -1116,10 +1115,6 @@ static void run_pause_menu(void) {
             sel = (sel + num_items - 2) % num_items;
         } else if (vmupro_btn_pressed(DPad_Down)) {
             sel = (sel + 2) % num_items;
-        } else if (vmupro_btn_pressed(Btn_Mode)) {
-            g_show_fps = !g_show_fps;
-            vmupro_snprintf(status_msg, sizeof(status_msg), "FPS HUD %s", g_show_fps ? "ON" : "OFF");
-            status_until_us = now_us + 1000000ULL;
         } else if (vmupro_btn_pressed(Btn_Bottom)) {
             in_menu = false;
         } else if (vmupro_btn_pressed(Btn_B)) {
@@ -1153,6 +1148,7 @@ static void run_pause_menu(void) {
                         break;
                     case 3: /* RESET GAME */
                         retro_reset();
+                        apply_software_brightness();
                         in_menu = false;
                         break;
                     case 4: /* SETTINGS */
@@ -1195,27 +1191,23 @@ static void run_pause_menu(void) {
                         g_frameskip_mode = (g_frameskip_mode + 1) % 4;
                         g_vars_dirty = true;
                         break;
-                    case 3: /* SMOOTH AUD */
-                        g_smooth_audio = !g_smooth_audio;
-                        break;
-                    case 4: /* VOLUME (moves UP: 0..100 in steps of 10) */
+                    case 3: /* VOLUME (moves UP: 0..100 in steps of 10) */
                         g_volume = (uint8_t)((g_volume + 10) % 110);
                         if (g_volume == 0) vmupro_audio_clear_ring_buffer();
                         break;
-                    case 5: /* BRIGHTNESS (moves UP: 10..100 in steps of 10) */
-                        g_brightness = (g_brightness >= 100) ? 10 : (uint8_t)(g_brightness + 10);
-                        vmupro_set_global_brightness(g_brightness);
-                        vmupro_snprintf(status_msg, sizeof(status_msg), "BRI %u (OS:%u)",
-                                        (unsigned)g_brightness,
-                                        (unsigned)vmupro_get_global_brightness());
-                        status_until_us = now_us + 2000000ULL;
-                        break;
-                    case 6: /* NATIVE BG */
+                    case 4: /* NATIVE BG */
                         g_native_bg = !g_native_bg;
                         break;
-                    case 7: /* QUICK RES */
+                    case 5: /* BRIGHTNESS (moves UP: 10..100 in steps of 10, software) */
+                        g_brightness = (g_brightness >= 100) ? 10 : (uint8_t)(g_brightness + 10);
+                        apply_software_brightness();
+                        break;
+                    case 6: /* QUICK RES */
                         g_quick_resume = !g_quick_resume;
                         save_settings();
+                        break;
+                    case 7: /* FPS HUD */
+                        g_show_fps = !g_show_fps;
                         break;
                     case 8: /* SAVE CFG */
                         if (save_settings()) vmupro_snprintf(status_msg, sizeof(status_msg), "CFG SAVED!");
@@ -1242,6 +1234,7 @@ static void free_race_buffers(void) {
     if (mainram)      { race_free(mainram);      mainram = NULL; }
     if (cpurom)       { race_free(cpurom);       cpurom = NULL; }
     if (totalpalette) { race_free(totalpalette); totalpalette = NULL; }
+    s_base_palette_valid = false;
     dacBufferL = NULL;
     g_mainrom_capacity = 0;
 }
@@ -1376,6 +1369,9 @@ void app_main(void) {
             continue;
         }
 
+        capture_base_palette();
+        apply_software_brightness();
+
         if (auto_load_state) {
             load_state_for_rom(rom_path);
         }
@@ -1396,20 +1392,17 @@ void app_main(void) {
         while (g_running) {
             g_frame_toggle++;
 
-            {
+            if (g_frameskip_mode == 1 && g_audio_status_cb.callback) {
                 uint32_t filled = 0, total = 0;
                 int pct = vmupro_get_ringbuffer_fill_state(&filled, &total);
-                g_audio_fill_pct = (pct < 0) ? 0 : pct;
-            }
+                if (pct < 0) pct = 0;
 
-            if (g_frameskip_mode == 1 && g_audio_status_cb.callback) {
-                int pct = g_audio_fill_pct;
                 if (pct < 20) heavy_skip = true;
                 else if (pct > 45) heavy_skip = false;
 
                 bool want_skip = false;
                 if (pct < 75) {
-                    int max_skips = (pct < 12) ? 3 : (heavy_skip ? 2 : 1);
+                    int max_skips = heavy_skip ? 2 : 1;
                     want_skip = (consec_skips < max_skips);
                 }
 
