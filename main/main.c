@@ -16,7 +16,7 @@
 #define STATE_DIR    "/sdcard/saves/ngpc"
 #define CFG_PATH     "/sdcard/saves/ngpc/ngpc.cfg"
 #define LAST_PATH    "/sdcard/saves/ngpc/last.txt"
-#define CFG_MAGIC    0x4E475032u
+#define CFG_MAGIC    0x4E475033u
 
 /* =========================================================================
  * Options Menu Tiled Background Scroll Settings (tile.jpg)
@@ -51,6 +51,7 @@ typedef struct {
     uint8_t volume;
     uint8_t show_fps;
     uint8_t quick_resume;
+    int8_t tz_hours;
 } ngpc_cfg_t;
 
 static bool g_running = true;
@@ -63,12 +64,13 @@ static int  g_scale_mode = 0;     /* 0=1.5X, 1=1:1, 2=2X Crop */
 static int  g_lcd_filter = 0;     /* 0=OFF, 1=Scanlines, 2=LCD Grid */
 static bool g_show_fps = false;
 static bool g_quick_resume = false;
+static int8_t g_tz_hours = -5;    /* Timezone offset (-12..+14), press MODE in menu to adjust */
 static uint8_t g_volume = 80;     /* 0..100 in steps of 10 */
 static int  g_frameskip_mode = 1; /* 0=Off, 1=Auto, 2=30fps (1/2), 3=20fps (1/3) */
 static bool g_vars_dirty = false;
 static uint32_t g_frame_toggle = 0;
 
-static int  g_clear_frames = 2;
+static int  g_clear_frames = 4;
 static uint16_t g_input_bits = 0;
 static struct retro_game_info_ext g_game_ext;
 static struct retro_audio_buffer_status_callback g_audio_status_cb = { NULL };
@@ -192,18 +194,32 @@ ldiv_t ldiv(long numer, long denom) {
 }
 
 time_t time(time_t *tloc) {
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
     time_t t = 1700000000LL;
+    if (gettimeofday(&tv, NULL) == 0 && tv.tv_sec >= 1700000000LL) {
+        t = (time_t)tv.tv_sec;
+    }
     if (tloc) *tloc = t;
     return t;
 }
 
 struct tm *localtime(const time_t *timep) {
-    (void)timep;
-    static struct tm t = {
-        .tm_sec = 0, .tm_min = 0, .tm_hour = 12,
-        .tm_mday = 1, .tm_mon = 0, .tm_year = 126,
-        .tm_wday = 0, .tm_yday = 0, .tm_isdst = 0
-    };
+    static struct tm t;
+    time_t sec = timep ? *timep : 1700000000LL;
+    int64_t local_sec = (int64_t)sec + (int64_t)g_tz_hours * 3600LL;
+    int64_t day_sec = local_sec % 86400LL;
+    if (day_sec < 0) day_sec += 86400LL;
+    t.tm_sec = (int)(day_sec % 60LL);
+    t.tm_min = (int)((day_sec % 3600LL) / 60LL);
+    t.tm_hour = (int)(day_sec / 3600LL);
+    t.tm_mday = 1;
+    t.tm_mon = 0;
+    t.tm_year = 126;
+    t.tm_wday = 0;
+    t.tm_yday = 0;
+    t.tm_isdst = 0;
     return &t;
 }
 
@@ -290,6 +306,7 @@ static void load_settings(void) {
         if (cfg.lcd_filter >= 0 && cfg.lcd_filter <= 2) g_lcd_filter = cfg.lcd_filter;
         if (cfg.frameskip_mode >= 0 && cfg.frameskip_mode <= 3) g_frameskip_mode = cfg.frameskip_mode;
         if (cfg.volume <= 100) g_volume = (uint8_t)(((cfg.volume + 5) / 10) * 10);
+        if (cfg.tz_hours >= -12 && cfg.tz_hours <= 14) g_tz_hours = cfg.tz_hours;
         g_show_fps = (cfg.show_fps != 0);
         g_quick_resume = (cfg.quick_resume != 0);
     }
@@ -303,7 +320,8 @@ static bool save_settings(void) {
         .frameskip_mode = g_frameskip_mode,
         .volume = g_volume,
         .show_fps = g_show_fps ? 1 : 0,
-        .quick_resume = g_quick_resume ? 1 : 0
+        .quick_resume = g_quick_resume ? 1 : 0,
+        .tz_hours = g_tz_hours
     };
     FILE *fp = fopen(CFG_PATH, "wb");
     if (!fp) return false;
@@ -318,6 +336,7 @@ static void restore_default_settings(void) {
     g_frameskip_mode = 1;
     g_show_fps = false;
     g_quick_resume = false;
+    g_tz_hours = -5;
     g_volume = 80;
     g_vars_dirty = true;
     save_settings();
@@ -505,7 +524,7 @@ static void video_cb(const void *data, unsigned width, unsigned height, size_t p
 
     if (g_clear_frames > 0) {
         if (g_scale_mode == 1 && width == 160 && height == 152) {
-            /* Fill both double-buffers with background.jpg bezel once for 1:1 Native */
+            /* Fill all framebuffers with background.jpg bezel for 1:1 Native */
             memcpy(dst_fb, k_native_bg, 240 * 240 * sizeof(uint16_t));
         } else {
             memset(dst_fb, 0, 240 * 240 * sizeof(uint16_t));
@@ -851,7 +870,23 @@ static void draw_pocket_background(uint16_t *fb, int scroll_x, int scroll_y) {
     }
 }
 
-static void format_uptime_clock(char *out, size_t out_sz) {
+static void format_current_clock(char *out, size_t out_sz) {
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    if (gettimeofday(&tv, NULL) == 0 && tv.tv_sec >= 1700000000LL) {
+        int64_t local_sec = (int64_t)tv.tv_sec + (int64_t)g_tz_hours * 3600LL;
+        int64_t day_sec = local_sec % 86400LL;
+        if (day_sec < 0) day_sec += 86400LL;
+        unsigned hr24 = (unsigned)(day_sec / 3600LL);
+        unsigned mn   = (unsigned)((day_sec % 3600LL) / 60LL);
+        bool is_pm = (hr24 >= 12u);
+        unsigned hr12 = hr24 % 12u;
+        if (hr12 == 0u) hr12 = 12u;
+        vmupro_snprintf(out, out_sz, "%u:%02u %s", hr12, mn, is_pm ? "PM" : "AM");
+        return;
+    }
+
     uint64_t up_sec = vmupro_get_time_us() / 1000000ULL;
     unsigned tot_min = (unsigned)((up_sec / 60ULL) % (24ULL * 60ULL));
     unsigned hr24 = tot_min / 60u;
@@ -895,7 +930,7 @@ static void run_sleep_standby(void) {
         vmupro_btn_read();
         vmupro_sleep_ms(20);
     }
-    g_clear_frames = 2;
+    g_clear_frames = 4;
 }
 
 static void run_pause_menu(void) {
@@ -930,7 +965,7 @@ static void run_pause_menu(void) {
         }
 
         char time_str[16];
-        format_uptime_clock(time_str, sizeof(time_str));
+        format_current_clock(time_str, sizeof(time_str));
 
         uint32_t scroll_step = (uint32_t)(now_us / MENU_SCROLL_US_PER_PX);
         int scroll_x = (int)scroll_step * MENU_SCROLL_DIR_X;
@@ -1065,6 +1100,11 @@ static void run_pause_menu(void) {
             sel = (sel + NUM_ITEMS - 2) % NUM_ITEMS;
         } else if (vmupro_btn_pressed(DPad_Down)) {
             sel = (sel + 2) % NUM_ITEMS;
+        } else if (vmupro_btn_pressed(Btn_Mode)) {
+            g_tz_hours++;
+            if (g_tz_hours > 14) g_tz_hours = -12;
+            vmupro_snprintf(status_msg, sizeof(status_msg), "TZ UTC%+d", (int)g_tz_hours);
+            status_until_us = now_us + 1500000ULL;
         } else if (vmupro_btn_pressed(Btn_Bottom)) {
             in_menu = false;
         } else if (vmupro_btn_pressed(Btn_B)) {
@@ -1167,7 +1207,7 @@ static void run_pause_menu(void) {
         vmupro_sleep_ms(16);
     }
 
-    g_clear_frames = 2;
+    g_clear_frames = 4;
     g_input_bits = 0;
 }
 
@@ -1202,7 +1242,7 @@ void app_main(void) {
     while (1) {
         g_running = true;
         g_reload_rom = false;
-        g_clear_frames = 2;
+        g_clear_frames = 4;
         g_input_bits = 0;
         g_scale_us_accum = 0;
         g_push_us_accum = 0;
@@ -1315,7 +1355,7 @@ void app_main(void) {
         }
 
         vmupro_audio_start_listen_mode();
-        g_clear_frames = 2;
+        g_clear_frames = 4;
 
         const uint64_t FRAME_US = 16667;
         uint64_t next_frame_us = vmupro_get_time_us();
@@ -1377,7 +1417,7 @@ void app_main(void) {
             } else if (power_tracking && vmupro_btn_released(Btn_Power)) {
                 power_tracking = false;
                 g_scale_mode = (g_scale_mode == 2) ? 0 : 2;
-                g_clear_frames = 2;
+                g_clear_frames = 4;
             }
 
             if (vmupro_btn_pressed(Btn_Bottom)) {
