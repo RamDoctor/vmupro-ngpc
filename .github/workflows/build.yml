@@ -374,18 +374,25 @@ jobs:
           import os, shutil
           from PIL import Image
 
-          def find_file(names):
-              for n in names:
-                  if os.path.exists(n):
-                      return n
+          def find_asset(stems):
+              for root, dirs, files in os.walk("."):
+                  dirs[:] = [d for d in dirs if d not in (".git", "vmupro-sdk", "build", "out", "race", "libgcc_objs")]
+                  for f in sorted(files):
+                      stem, ext = os.path.splitext(f.lower())
+                      if stem in stems and ext in (".png", ".jpg", ".jpeg", ".bmp"):
+                          return os.path.join(root, f)
               return None
 
           def to_be565(r, g, b):
               le = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
               return ((le & 0xFF) << 8) | (le >> 8)
 
-          # 1. App Icon -> 76x76 icon.bmp
-          icon_src = find_file(["icon.png", "icon.PNG", "icon.jpg", "icon.JPG"])
+          icon_src = find_asset({"icon"})
+          tile_src = find_asset({"tile"})
+          bg_src   = find_asset({"background", "bg"})
+          print(f"ASSETS FOUND -> icon={icon_src} tile={tile_src} bg={bg_src}")
+          print("ROOT FILES ->", sorted(os.listdir(".")))
+
           if icon_src:
               im = Image.open(icon_src).convert("RGBA")
               im.thumbnail((76, 76), Image.Resampling.LANCZOS)
@@ -395,8 +402,6 @@ jobs:
           else:
               shutil.copy("vmupro-sdk/examples/network/icon.bmp", "icon.bmp")
 
-          # 2. Menu Tile (tile.jpg -> 64x64) & Native Bezel (background.jpg -> 240x240)
-          tile_src = find_file(["tile.jpg", "tile.JPG", "tile.jpeg", "tile.png", "tile.PNG"])
           if tile_src:
               tim = Image.open(tile_src).convert("RGB").resize((64, 64), Image.Resampling.LANCZOS)
               tile_px = [to_be565(*tim.getpixel((x, y))) for y in range(64) for x in range(64)]
@@ -404,12 +409,13 @@ jobs:
               c0 = to_be565(72, 212, 216)
               tile_px = [c0] * (64 * 64)
 
-          bg_src = find_file(["background.jpg", "background.JPG", "background.jpeg", "background.png", "background.PNG"])
           if bg_src:
               bim = Image.open(bg_src).convert("RGB").resize((240, 240), Image.Resampling.LANCZOS)
               bg_px = [to_be565(*bim.getpixel((x, y))) for y in range(240) for x in range(240)]
           else:
               bg_px = [0] * (240 * 240)
+
+          print("BG non-black pixels:", sum(1 for v in bg_px if v != 0), "of", len(bg_px))
 
           with open("main/bg_assets.h", "w") as f:
               f.write("#pragma once\n#include <stdint.h>\n\n")
